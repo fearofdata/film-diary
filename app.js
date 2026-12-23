@@ -1,0 +1,2071 @@
+/*
+  오늘의 필름 일기 · 화면 (app.js)
+  GitHub Pages 미리보기 단계 — 데이터는 api.js(localStorage)에만 저장합니다.
+*/
+
+import * as store from './api.js';
+import { buildLocalDraft } from './draft.js';
+
+const $ = (id) => document.getElementById(id);
+
+/* ── 화면 상태 ─────────────────────────────────────────────── */
+
+let currentDate = store.todayStr();
+let activeTab = 'today';
+let calMonth = currentDate.slice(0, 7);
+
+let confirmDeleteMomentId = null;
+let confirmDeleteEntry = false;
+let confirmRewrite = false;
+let editingEntry = false;
+
+let pendingPhoto = null;     // { dataUrl, meta } — 한 장 올리기 미리보기
+let pendingDateMode = 'view';
+
+let batchUploading = false;
+let batchQueue = [];
+let batchSeenSignatures = new Set();
+let batchSeenAt = 0;
+
+let selectedStopId = null;
+let weatherStatus = 'idle';  // 'idle' | 'loading' | 'ok' | 'fail'
+let weatherSeq = 0;
+let dayLoadSeq = 0;
+let deferredPrompt = null;
+
+/* ── DOM ──────────────────────────────────────────────────── */
+
+const datePicker = $('datePicker');
+const dateStrip = $('dateStrip');
+const framesGrid = $('framesGrid');
+const sheetLabel = $('sheetLabel');
+const sheetCount = $('sheetCount');
+const journalContent = $('journalContent');
+const photoInput = $('photoInput');
+const composer = $('composer');
+const composerImg = $('composerImg');
+const composerExif = $('composerExif');
+const memoInput = $('memoInput');
+const saveMomentBtn = $('saveMomentBtn');
+const cancelComposeBtn = $('cancelComposeBtn');
+const uploadProgress = $('uploadProgress');
+const uploadProgressText = $('uploadProgressText');
+const uploadProgressFill = $('uploadProgressFill');
+const toastEl = $('toast');
+
+const routeCard = $('routeCard');
+const routeTitle = $('routeTitle');
+const routeCount = $('routeCount');
+const routeBar = $('routeBar');
+const routeMapWrap = $('routeMapWrap');
+const routeSvgWrap = $('routeSvgWrap');
+const routeSvg = $('routeSvg');
+const routeCurrent = $('routeCurrent');
+const naverLink = $('naverLink');
+const googleLink = $('googleLink');
+
+const a2hsBanner = $('a2hsBanner');
+const a2hsStatusText = $('a2hsStatusText');
+const toneHint = $('toneHint');
+const storageSummary = $('storageSummary');
+
+const calTitle = $('calTitle');
+const calGrid = $('calGrid');
+const searchInput = $('searchInput');
+const searchResults = $('searchResults');
+
+const sheetBackdrop = $('sheetBackdrop');
+const sheetEl = $('sheet');
+
+/* ── 작은 도우미 ─────────────────────────────────────────── */
+
+let toastTimer = null;
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+function nowTimeStr() {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
+function withRo(word) {
+  const code = word.charCodeAt(word.length - 1);
+  const hasFinal = (code - 0xac00) % 28 !== 0;
+  return `${word}${hasFinal ? '으로' : '로'}`;
+}
+
+function storageErrorMessage(err) {
+  if (err && err.code === 'quota') return '저장 공간이 부족해요 · 사진 몇 장을 지우거나 설정에서 모든 기록 지우기를 해 주세요';
+  return '저장하지 못했어요 · 잠시 뒤 다시 시도해 주세요';
+}
+
+function isStandalone() {
+  return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+}
+
+/* ── 사진 메타데이터(EXIF): JPEG · HEIC/HEIF(ISOBMFF) · PNG(eXIf) · WebP(EXIF) ──
+   work/setlog-ray-diary 검증본에서 그대로 이관 */
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function localDateStr(d) {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function localTimeStr(d) {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function tiffEndian(view, tiff) {
+  if (tiff < 0 || tiff + 8 > view.byteLength) return null;
+  const bo = view.getUint16(tiff);
+  if (bo !== 0x4949 && bo !== 0x4d4d) return null;
+  const little = bo === 0x4949;
+  if (view.getUint16(tiff + 2, little) !== 42) return null;
+  const ifd0 = view.getUint32(tiff + 4, little);
+  if (ifd0 < 8 || tiff + ifd0 + 2 > view.byteLength) return null;
+  return little;
+}
+
+function findTiffInBlock(view, start, end) {
+  end = Math.min(end, view.byteLength);
+  if (start < 0 || start >= end) return -1;
+  if (tiffEndian(view, start) !== null) return start;
+  if (start + 6 <= end && view.getUint32(start) === 0x45786966 && view.getUint16(start + 4) === 0 &&
+      tiffEndian(view, start + 6) !== null) {
+    return start + 6;
+  }
+  for (let p = start + 1; p + 4 <= end; p++) {
+    const w = view.getUint32(p);
+    if ((w === 0x49492a00 || w === 0x4d4d002a) && tiffEndian(view, p) !== null) return p;
+  }
+  return -1;
+}
+
+function readIsoBoxes(view, start, end) {
+  const boxes = [];
+  let off = start;
+  while (off + 8 <= end) {
+    let size = view.getUint32(off);
+    const type = String.fromCharCode(view.getUint8(off + 4), view.getUint8(off + 5), view.getUint8(off + 6), view.getUint8(off + 7));
+    let header = 8;
+    if (size === 1) {
+      if (off + 16 > end) break;
+      size = view.getUint32(off + 8) * 4294967296 + view.getUint32(off + 12);
+      header = 16;
+    } else if (size === 0) {
+      size = end - off;
+    }
+    if (size < header || off + size > end) break;
+    boxes.push({ type, start: off, dataStart: off + header, end: off + size });
+    off += size;
+  }
+  return boxes;
+}
+
+function parseIloc(view, box) {
+  const map = new Map();
+  let p = box.dataStart;
+  if (p + 8 > box.end) return map;
+  const version = view.getUint8(p);
+  p += 4;
+  const b1 = view.getUint8(p++);
+  const offsetSize = b1 >> 4;
+  const lengthSize = b1 & 0x0f;
+  const b2 = view.getUint8(p++);
+  const baseOffsetSize = b2 >> 4;
+  const indexSize = (version === 1 || version === 2) ? (b2 & 0x0f) : 0;
+  let itemCount;
+  if (version < 2) { itemCount = view.getUint16(p); p += 2; } else { itemCount = view.getUint32(p); p += 4; }
+  const readSized = (size) => {
+    let v = 0;
+    if (size === 8) {
+      v = view.getUint32(p) * 4294967296 + view.getUint32(p + 4);
+      p += 8;
+      return v;
+    }
+    for (let i = 0; i < size; i++) v = v * 256 + view.getUint8(p + i);
+    p += size;
+    return v;
+  };
+  for (let i = 0; i < itemCount && p < box.end; i++) {
+    let itemId;
+    if (version < 2) { itemId = view.getUint16(p); p += 2; } else { itemId = view.getUint32(p); p += 4; }
+    let construction = 0;
+    if (version === 1 || version === 2) {
+      construction = view.getUint16(p) & 0x000f;
+      p += 2;
+    }
+    p += 2; // data_reference_index
+    const baseOffset = readSized(baseOffsetSize);
+    const extentCount = view.getUint16(p);
+    p += 2;
+    const extents = [];
+    for (let k = 0; k < extentCount && p < box.end; k++) {
+      if (indexSize) readSized(indexSize);
+      const extOffset = readSized(offsetSize);
+      const extLength = readSized(lengthSize);
+      extents.push({ offset: baseOffset + extOffset, length: extLength, construction });
+    }
+    map.set(itemId, extents);
+  }
+  return map;
+}
+
+function findExifTiffInHeif(view) {
+  const len = view.byteLength;
+  const top = readIsoBoxes(view, 0, len);
+  const meta = top.find((b) => b.type === 'meta');
+  if (!meta) return -1;
+  const metaChildren = readIsoBoxes(view, meta.dataStart + 4, meta.end);
+  const idat = metaChildren.find((b) => b.type === 'idat');
+  const iinf = metaChildren.find((b) => b.type === 'iinf');
+  const iloc = metaChildren.find((b) => b.type === 'iloc');
+
+  const exifIds = [];
+  if (iinf) {
+    const version = view.getUint8(iinf.dataStart);
+    const q = iinf.dataStart + 4 + (version === 0 ? 2 : 4);
+    for (const infe of readIsoBoxes(view, q, iinf.end)) {
+      if (infe.type !== 'infe') continue;
+      const v = view.getUint8(infe.dataStart);
+      let r = infe.dataStart + 4;
+      let itemId;
+      if (v >= 3) { itemId = view.getUint32(r); r += 4; } else { itemId = view.getUint16(r); r += 2; }
+      r += 2; // item_protection_index
+      if (v >= 2 && r + 4 <= infe.end &&
+          String.fromCharCode(view.getUint8(r), view.getUint8(r + 1), view.getUint8(r + 2), view.getUint8(r + 3)) === 'Exif') {
+        exifIds.push(itemId);
+      }
+    }
+  }
+  if (iloc && exifIds.length) {
+    const locations = parseIloc(view, iloc);
+    for (const id of exifIds) {
+      const extents = locations.get(id) || [];
+      for (const ext of extents) {
+        const abs = ext.construction === 1 && idat ? idat.dataStart + ext.offset : ext.offset;
+        const end = Math.min(len, abs + (ext.length || (len - abs)));
+        if (abs < 0 || abs >= len || end <= abs) continue;
+        const head = view.getUint32(abs);
+        const candidates = [abs + 4 + head, abs + 4, abs];
+        for (const c of candidates) {
+          if (tiffEndian(view, c) !== null) return c;
+        }
+        const found = findTiffInBlock(view, abs, end);
+        if (found >= 0) return found;
+      }
+    }
+  }
+  const inMeta = findTiffInBlock(view, meta.dataStart + 4, meta.end);
+  if (inMeta >= 0) return inMeta;
+
+  for (const b of top) {
+    if (b.type !== 'mdat') continue;
+    for (let p = b.dataStart; p + 10 <= b.end; p++) {
+      if (view.getUint32(p) === 0x45786966 && view.getUint16(p + 4) === 0 &&
+          tiffEndian(view, p + 6) !== null) {
+        return p + 6;
+      }
+    }
+  }
+  return -1;
+}
+
+function parseExif(buffer) {
+  const out = { date: '', time: '', lat: null, lng: null };
+  try {
+    const view = new DataView(buffer);
+    const len = view.byteLength;
+    if (len < 12) return out;
+    let tiff = -1;
+
+    if (view.getUint16(0) === 0xffd8) {
+      // JPEG: APP1 Exif\0\0
+      let off = 2;
+      while (off + 4 <= len) {
+        if (view.getUint8(off) !== 0xff) break;
+        const marker = view.getUint8(off + 1);
+        if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { off += 2; continue; }
+        if (marker === 0xda || marker === 0xd9) break;
+        const segLen = view.getUint16(off + 2);
+        if (segLen < 2) break;
+        if (marker === 0xe1 && off + 10 <= len &&
+            view.getUint32(off + 4) === 0x45786966 && view.getUint16(off + 8) === 0) {
+          tiff = off + 10;
+          break;
+        }
+        off += 2 + segLen;
+      }
+    } else if (view.getUint32(0) === 0x89504e47) {
+      // PNG: eXIf 청크
+      let off = 8;
+      while (off + 12 <= len) {
+        const chunkLen = view.getUint32(off);
+        if (chunkLen > len || off + 12 + chunkLen > len) break;
+        const type = view.getUint32(off + 4);
+        if (type === 0x65584966) {
+          tiff = findTiffInBlock(view, off + 8, off + 8 + chunkLen);
+          break;
+        }
+        if (type === 0x49454e44) break;
+        off += 12 + chunkLen;
+      }
+    } else if (view.getUint32(0) === 0x52494646 && view.getUint32(8) === 0x57454250) {
+      // WebP: RIFF....WEBP, EXIF 청크
+      let off = 12;
+      while (off + 8 <= len) {
+        const chunkLen = view.getUint32(off + 4, true);
+        if (off + 8 + chunkLen > len) break;
+        if (view.getUint32(off) === 0x45584946) {
+          tiff = findTiffInBlock(view, off + 8, off + 8 + chunkLen);
+          break;
+        }
+        off += 8 + chunkLen + (chunkLen & 1);
+      }
+    } else if (view.getUint32(4) === 0x66747970) {
+      // HEIC/HEIF: ISOBMFF ftyp
+      tiff = findExifTiffInHeif(view);
+    }
+
+    if (tiff < 0) return out;
+    const little = tiffEndian(view, tiff);
+    if (little === null) return out;
+    const ifd0Off = tiff + view.getUint32(tiff + 4, little);
+    const typeSize = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8, 12: 8 };
+
+    function readIfd(dirOff) {
+      const entries = {};
+      if (dirOff < 0 || dirOff + 2 > view.byteLength) return entries;
+      const count = view.getUint16(dirOff, little);
+      for (let i = 0; i < count; i++) {
+        const e = dirOff + 2 + i * 12;
+        if (e + 12 > view.byteLength) break;
+        const tag = view.getUint16(e, little);
+        const type = view.getUint16(e + 2, little);
+        const count2 = view.getUint32(e + 4, little);
+        entries[tag] = { type, count: count2, pos: e + 8 };
+      }
+      return entries;
+    }
+    function dataOff(entry) {
+      const size = (typeSize[entry.type] || 1) * entry.count;
+      if (size <= 4) return entry.pos;
+      return tiff + view.getUint32(entry.pos, little);
+    }
+    function readAscii(entry) {
+      if (!entry) return '';
+      const p = dataOff(entry);
+      let s = '';
+      for (let i = 0; i < entry.count && p + i < view.byteLength; i++) {
+        const c = view.getUint8(p + i);
+        if (c === 0) break;
+        s += String.fromCharCode(c);
+      }
+      return s.trim();
+    }
+    function readRationals(entry) {
+      if (!entry) return null;
+      const p = dataOff(entry);
+      const arr = [];
+      for (let i = 0; i < Math.min(entry.count, 4); i++) {
+        if (p + i * 8 + 8 > view.byteLength) break;
+        const num = view.getUint32(p + i * 8, little);
+        const den = view.getUint32(p + i * 8 + 4, little);
+        arr.push(den ? num / den : 0);
+      }
+      return arr;
+    }
+    function readLong(entry) {
+      if (!entry) return 0;
+      if (entry.type === 3) return view.getUint16(entry.pos, little);
+      return view.getUint32(entry.pos, little);
+    }
+
+    const ifd0 = readIfd(ifd0Off);
+    const exifPtr = readLong(ifd0[0x8769]);
+    const exifIfd = exifPtr ? readIfd(tiff + exifPtr) : {};
+    const gpsPtr = readLong(ifd0[0x8825]);
+    const gpsIfd = gpsPtr ? readIfd(tiff + gpsPtr) : {};
+
+    const dtRaw = readAscii(exifIfd[0x9003]) || readAscii(exifIfd[0x9004]) || readAscii(ifd0[0x0132]);
+    const m = dtRaw.match(/^(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2})/);
+    if (m) {
+      const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+      if (y >= 1990 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        out.date = `${m[1]}-${m[2]}-${m[3]}`;
+        if (Number(m[4]) <= 23 && Number(m[5]) <= 59) out.time = `${m[4]}:${m[5]}`;
+      }
+    }
+
+    const latArr = readRationals(gpsIfd[0x0002]);
+    const lngArr = readRationals(gpsIfd[0x0004]);
+    if (latArr && lngArr && latArr.length >= 2 && lngArr.length >= 2) {
+      let lat = latArr[0] + (latArr[1] || 0) / 60 + (latArr[2] || 0) / 3600;
+      let lng = lngArr[0] + (lngArr[1] || 0) / 60 + (lngArr[2] || 0) / 3600;
+      const latRef = readAscii(gpsIfd[0x0001]).toUpperCase();
+      const lngRef = readAscii(gpsIfd[0x0003]).toUpperCase();
+      if (latRef === 'S') lat = -lat;
+      if (lngRef === 'W') lng = -lng;
+      if (isFinite(lat) && isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 &&
+          !(Math.abs(lat) < 1e-6 && Math.abs(lng) < 1e-6)) {
+        out.lat = Number(lat.toFixed(6));
+        out.lng = Number(lng.toFixed(6));
+      }
+    }
+  } catch (e) {
+    /* malformed EXIF — fall back to defaults */
+  }
+  return out;
+}
+
+// 사진 파일 → 촬영 일시·좌표. EXIF 가 없으면 lastModified 가 현재 시각과 2분 이상 차이 날 때만 보조값으로 쓰고,
+// 그 밖에는 지금 시각으로 기록한다. source: 'exif' | 'mtime' | 'now'
+function extractPhotoMeta(file, buffer) {
+  let ex = {};
+  if (buffer) ex = parseExif(buffer);
+  const lat = typeof ex.lat === 'number' ? ex.lat : null;
+  const lng = typeof ex.lng === 'number' ? ex.lng : null;
+  if (ex.time) {
+    return { date: ex.date || '', time: ex.time, lat, lng, source: 'exif' };
+  }
+  const lm = file && typeof file.lastModified === 'number' ? file.lastModified : NaN;
+  const nowMs = Date.now();
+  if (isFinite(lm) && lm > 0 && Math.abs(nowMs - lm) >= 2 * 60 * 1000) {
+    const d = new Date(lm);
+    if (!isNaN(d.getTime()) && d.getFullYear() >= 1990) {
+      return { date: localDateStr(d), time: localTimeStr(d), lat, lng, source: 'mtime' };
+    }
+  }
+  return { date: ex.date || '', time: nowTimeStr(), lat, lng, source: 'now' };
+}
+
+/* ── 사진 압축 (EXIF 추출 후, 브라우저 저장 공간을 아끼려 줄여서 보관) ── */
+
+function fileToDataURL(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (ev) => resolve(ev.target.result);
+    reader.onerror = () => reject(new Error('read_failed'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadImageEl(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('decode_failed'));
+    img.src = src;
+  });
+}
+
+async function compressPhoto(file) {
+  const dataUrl = await fileToDataURL(file);
+  const img = await loadImageEl(dataUrl);
+  const maxSide = 700;
+  let w = img.naturalWidth || img.width;
+  let h = img.naturalHeight || img.height;
+  if (!w || !h) throw new Error('decode_failed');
+  if (w > maxSide || h > maxSide) {
+    if (w >= h) { h = Math.round(h * maxSide / w); w = maxSide; }
+    else { w = Math.round(w * maxSide / h); h = maxSide; }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0, w, h);
+  let q = 0.72;
+  let out = canvas.toDataURL('image/jpeg', q);
+  while (out.length > 120000 && q > 0.36) {
+    q -= 0.08;
+    out = canvas.toDataURL('image/jpeg', q);
+  }
+  if (!out || !out.startsWith('data:image') || out.length < 200) throw new Error('decode_failed');
+  return out;
+}
+
+async function compressPhotoWithRetry(file) {
+  try {
+    return await compressPhoto(file);
+  } catch (e) {
+    await new Promise((r) => setTimeout(r, 250));
+    return compressPhoto(file);
+  }
+}
+
+/* ── 하단 시트(모달) ──────────────────────────────────────── */
+
+let sheetCloseTimer = null;
+
+function openSheet(html, onOpen) {
+  clearTimeout(sheetCloseTimer);
+  sheetEl.innerHTML = html;
+  sheetBackdrop.hidden = false;
+  document.body.style.overflow = 'hidden';
+  requestAnimationFrame(() => sheetBackdrop.classList.add('open'));
+  sheetEl.querySelectorAll('[data-sheet-close]').forEach((b) => b.addEventListener('click', closeSheet));
+  if (onOpen) onOpen();
+}
+
+function closeSheet() {
+  sheetBackdrop.classList.remove('open');
+  document.body.style.overflow = '';
+  sheetCloseTimer = setTimeout(() => {
+    if (!sheetBackdrop.classList.contains('open')) sheetBackdrop.hidden = true;
+  }, 220);
+}
+
+function isSheetOpen() {
+  return !sheetBackdrop.hidden && sheetBackdrop.classList.contains('open');
+}
+
+sheetBackdrop.addEventListener('click', (e) => {
+  if (e.target === sheetBackdrop) closeSheet();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && isSheetOpen()) closeSheet();
+});
+
+/* ── 탭 전환 ──────────────────────────────────────────────── */
+
+function switchTab(name, { initial = false } = {}) {
+  if (!['today', 'calendar', 'settings'].includes(name)) name = 'today';
+  activeTab = name;
+  document.querySelectorAll('.tab-panel').forEach((el) => { el.hidden = el.dataset.tab !== name; });
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    const on = btn.dataset.tab === name;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  if (name === 'calendar') renderCalendar();
+  if (name === 'settings') renderSettings();
+  try { history.replaceState(null, '', `#${name}`); } catch (e) { /* file:// 등 */ }
+  if (!initial) window.scrollTo(0, 0);
+}
+
+/* ── 오늘 탭: 날짜 · 날씨 ─────────────────────────────────── */
+
+function renderDateStrip() {
+  const summary = store.getDatesSummary();
+  const map = new Map(summary.map((s) => [s.date, s]));
+  const todayIso = store.todayStr();
+  const list = [];
+  for (let i = 0; i < 7; i++) list.push(store.shiftDate(todayIso, -i));
+  if (!list.includes(currentDate)) list.unshift(currentDate);
+
+  dateStrip.innerHTML = list.map((d) => {
+    const info = map.get(d);
+    const count = info ? info.count : 0;
+    const hasEntry = info ? info.hasEntry : false;
+    const label = d === todayIso ? '오늘' : store.shortDateLabel(d);
+    const dots = [];
+    for (let k = 0; k < Math.min(count, 3); k++) dots.push('<span class="dot"></span>');
+    if (hasEntry) dots.push('<span class="dot diary"></span>');
+    return `
+      <button class="day-pill ${d === currentDate ? 'active' : ''}" data-date="${d}" type="button" aria-label="${d} 보기" aria-pressed="${d === currentDate}">
+        <span>${label}</span>
+        <span class="dots">${dots.join('')}</span>
+      </button>`;
+  }).join('');
+
+  dateStrip.querySelectorAll('.day-pill').forEach((btn) => {
+    btn.addEventListener('click', () => loadDay(btn.dataset.date));
+  });
+}
+
+async function ensureWeather(date) {
+  const moments = store.getMoments(date);
+  const firstGeo = moments.find((m) => typeof m.lat === 'number' && typeof m.lng === 'number');
+  const coords = firstGeo
+    ? { lat: firstGeo.lat, lng: firstGeo.lng, label: firstGeo.place_name || '촬영 위치' }
+    : { lat: store.DEFAULT_PLACE.lat, lng: store.DEFAULT_PLACE.lng, label: store.DEFAULT_PLACE.label };
+  const key = store.weatherCoordKey(coords);
+  const cached = store.getWeather(date);
+  const labelStale = cached && cached.place === '촬영 위치' && coords.label !== '촬영 위치';
+  const fresh = cached && cached.coord_key === key && !labelStale &&
+    (Date.now() - Date.parse(cached.fetched_at || 0) < 6 * 3600 * 1000);
+  if (fresh) {
+    if (date === currentDate) weatherStatus = 'ok';
+    return cached;
+  }
+  const seq = ++weatherSeq;
+  if (date === currentDate) {
+    weatherStatus = cached ? 'ok' : 'loading';
+    if (!editingEntry) renderJournal();
+  }
+  const data = await store.loadWeather(date, coords, key);
+  if (seq === weatherSeq && date === currentDate) {
+    weatherStatus = data ? 'ok' : 'fail';
+    if (!editingEntry) renderJournal();
+  }
+  return data;
+}
+
+function weatherBlockHtml(weather) {
+  if (weather && weather.summary_line) {
+    return `
+      <div class="journal-weather">
+        <div class="journal-weather-line">${escapeHtml(weather.summary_line)}</div>
+        <div class="journal-weather-attr">날씨 데이터 <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a></div>
+      </div>`;
+  }
+  if (weatherStatus === 'loading') {
+    return '<div class="journal-weather"><div class="journal-weather-line journal-weather-muted">날씨를 불러오는 중…</div></div>';
+  }
+  if (weatherStatus === 'fail') {
+    return '<div class="journal-weather"><div class="journal-weather-line journal-weather-muted">날씨 정보를 지금은 불러오지 못했어요</div></div>';
+  }
+  return '';
+}
+
+/* ── 오늘 탭: 필름 시트(사진 컷) ──────────────────────────── */
+
+function renderFrames() {
+  const moments = store.getMoments(currentDate);
+  sheetLabel.textContent = `FILM LOG · ${currentDate}`;
+  sheetCount.textContent = `${moments.length} / ${store.MAX_CUTS_PER_DAY} CUTS`;
+
+  const cards = moments.map((m, idx) => {
+    const num = String(idx + 1).padStart(2, '0');
+    const isConfirm = confirmDeleteMomentId === m.id;
+    const placeBit = m.place_name ? `<span class="frame-place">📍 ${escapeHtml(m.place_name)}</span>` : '';
+    return `
+      <div class="frame">
+        <span class="frame-num">${num}</span>
+        <button class="frame-del ${isConfirm ? 'confirming' : ''}" data-del="${escapeHtml(m.id)}" type="button" aria-label="사진 삭제">${isConfirm ? '삭제?' : '×'}</button>
+        <div class="frame-img-wrap"><img src="${m.photo}" alt="기록 사진 ${num}" loading="lazy"></div>
+        <div class="frame-meta">
+          <button class="frame-when" data-edit-id="${escapeHtml(m.id)}" type="button" aria-label="촬영 시간과 장소 고치기">
+            <span class="frame-time">🕘 ${escapeHtml(m.time_str)}</span>
+            <span class="frame-edit-pencil" aria-hidden="true">✎</span>
+          </button>
+          ${placeBit}
+          <input type="text" class="frame-memo-input" maxlength="80" placeholder="메모 없음 · 눌러서 입력" value="${escapeHtml(m.memo || '')}" data-memo-id="${escapeHtml(m.id)}" data-prev-memo="${escapeHtml(m.memo || '')}" enterkeyhint="done" autocomplete="off" aria-label="사진 메모">
+        </div>
+      </div>`;
+  });
+
+  const emptySlots = Math.min(3, Math.max(0, store.MAX_CUTS_PER_DAY - moments.length));
+  for (let i = 0; i < emptySlots; i++) {
+    const num = String(moments.length + i + 1).padStart(2, '0');
+    cards.push(`
+      <button class="frame-empty" data-add="1" type="button">
+        <div class="plus">+</div>
+        <span>${num}번 컷 추가</span>
+      </button>`);
+  }
+
+  framesGrid.innerHTML = cards.join('');
+
+  framesGrid.querySelectorAll('[data-add]').forEach((btn) => {
+    btn.addEventListener('click', () => photoInput.click());
+  });
+
+  framesGrid.querySelectorAll('.frame-when').forEach((btn) => {
+    btn.addEventListener('click', () => openEditMomentSheet(btn.dataset.editId));
+  });
+
+  framesGrid.querySelectorAll('.frame-memo-input').forEach((inp) => {
+    inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        inp.blur();
+      } else if (ev.key === 'Escape') {
+        inp.value = inp.dataset.prevMemo || '';
+        inp.blur();
+      }
+    });
+    inp.addEventListener('blur', () => { saveMemoInput(inp); });
+  });
+
+  framesGrid.querySelectorAll('[data-del]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.del;
+      if (confirmDeleteMomentId !== id) {
+        confirmDeleteMomentId = id;
+        renderFrames();
+        return;
+      }
+      confirmDeleteMomentId = null;
+      try {
+        store.deleteMoment(id);
+        renderToday();
+        ensureWeather(currentDate);
+        showToast('사진 컷을 지웠어요');
+      } catch (e) {
+        showToast('삭제하지 못했어요');
+      }
+    });
+  });
+}
+
+function saveMemoInput(input) {
+  const id = input.dataset.memoId;
+  if (!id) return;
+  const prev = input.dataset.prevMemo || '';
+  const next = (input.value || '').trim().slice(0, 80);
+  if (next === prev) {
+    if (input.value !== prev) input.value = prev;
+    return;
+  }
+  if (input.dataset.saving === '1') return;
+  input.dataset.saving = '1';
+  try {
+    store.updateMoment(id, { memo: next });
+    input.value = next;
+    input.dataset.prevMemo = next;
+    input.classList.add('saved');
+    setTimeout(() => input.classList.remove('saved'), 1200);
+    renderRoute();
+    if (!editingEntry) renderJournal();
+    showToast('메모를 저장했어요');
+  } catch (e) {
+    input.value = prev;
+    showToast('메모를 저장하지 못했어요');
+  } finally {
+    input.dataset.saving = '0';
+  }
+}
+
+function openEditMomentSheet(id) {
+  const m = store.getMomentById(id);
+  if (!m) return;
+  openSheet(`
+    <div class="sheet-grab"></div>
+    <h3 class="sheet-title">촬영 시간·장소 고치기</h3>
+    <p class="sheet-desc">사진에 시간·장소 정보가 없거나 다르면 여기서 직접 고칠 수 있어요.</p>
+    <div class="form-grid">
+      <div class="form-row">
+        <label class="form-label">날짜<input type="date" class="field-input" id="editMomentDate" value="${m.date}"></label>
+        <label class="form-label">시각<input type="time" class="field-input" id="editMomentTime" value="${escapeHtml(m.time_str)}"></label>
+      </div>
+      <label class="form-label">장소<input type="text" class="field-input" id="editMomentPlace" value="${escapeHtml(m.place_name || '')}" placeholder="예: 성수동 카페" maxlength="40" autocomplete="off"></label>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn" data-sheet-close type="button">취소</button>
+      <button class="btn btn-primary" id="editMomentSave" type="button">저장</button>
+    </div>
+  `, () => {
+    $('editMomentSave').addEventListener('click', () => {
+      const dateVal = $('editMomentDate').value;
+      const timeVal = $('editMomentTime').value;
+      const placeVal = $('editMomentPlace').value.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateVal)) { showToast('날짜를 골라 주세요'); return; }
+      if (!/^\d{2}:\d{2}/.test(timeVal)) { showToast('시각을 골라 주세요'); return; }
+      try {
+        store.updateMoment(id, { date: dateVal, time_str: timeVal.slice(0, 5), place_name: placeVal });
+      } catch (e) {
+        showToast(storageErrorMessage(e));
+        return;
+      }
+      closeSheet();
+      if (dateVal !== currentDate) loadDay(dateVal);
+      else { renderToday(); ensureWeather(currentDate); }
+      showToast('시간·장소를 고쳤어요');
+    });
+  });
+}
+
+/* ── 오늘 탭: 동선 미니맵 (SVG) ───────────────────────────── */
+
+function haversine(a, b) {
+  const R = 6371000;
+  const rad = (d) => d * Math.PI / 180;
+  const dLat = rad(b.lat - a.lat);
+  const dLng = rad(b.lng - a.lng);
+  const s = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(s));
+}
+
+function formatDist(m) {
+  if (m >= 1000) return `${(m / 1000).toFixed(1)}km`;
+  return `${Math.round(m)}m`;
+}
+
+function geoStops() {
+  return store.getMoments(currentDate).filter((m) =>
+    typeof m.lat === 'number' && typeof m.lng === 'number' && isFinite(m.lat) && isFinite(m.lng));
+}
+
+function renderRoute() {
+  const stops = geoStops();
+  if (!stops.length) {
+    routeCard.style.display = 'none';
+    routeBar.innerHTML = '';
+    routeSvg.innerHTML = '';
+    selectedStopId = null;
+    return;
+  }
+  routeCard.style.display = 'block';
+  const isToday = currentDate === store.todayStr();
+  routeTitle.textContent = isToday ? '📍 오늘의 동선' : `📍 ${store.shortDateLabel(currentDate).replace('/', '.')} 동선`;
+  routeCount.textContent = `${stops.length} SPOTS`;
+  if (!stops.some((s) => s.id === selectedStopId)) selectedStopId = stops[0].id;
+
+  let html = '';
+  stops.forEach((s, i) => {
+    if (i > 0) html += `<span class="route-seg">${formatDist(haversine(stops[i - 1], s))}</span>`;
+    const label = s.place_name || s.memo || '기록';
+    html += `
+      <button class="route-stop ${s.id === selectedStopId ? 'active' : ''}" data-stop-id="${escapeHtml(s.id)}" type="button">
+        <span class="route-stop-time">${escapeHtml(s.time_str || '')}</span>
+        <span class="route-stop-name">${escapeHtml(label)}</span>
+      </button>`;
+  });
+  routeBar.innerHTML = html;
+  routeBar.querySelectorAll('.route-stop').forEach((btn) => {
+    btn.addEventListener('click', () => selectStop(btn.dataset.stopId));
+  });
+  renderRouteMiniMap(stops);
+  updateRouteLinks(stops);
+}
+
+function selectStop(id) {
+  if (!id) return;
+  selectedStopId = id;
+  routeBar.querySelectorAll('.route-stop').forEach((b) => {
+    b.classList.toggle('active', b.dataset.stopId === id);
+  });
+  routeSvg.querySelectorAll('.route-node').forEach((node) => {
+    node.classList.toggle('active', node.dataset.stopId === id);
+  });
+  updateRouteLinks(geoStops());
+}
+
+// 위경도 비율을 유지해 SVG 박스 안에 투영한다(북쪽=위, 동쪽=오른쪽).
+function projectRoutePoints(stops, width, height, pad) {
+  const lats = stops.map((s) => s.lat);
+  const lngs = stops.map((s) => s.lng);
+  const minLat = Math.min.apply(null, lats), maxLat = Math.max.apply(null, lats);
+  const minLng = Math.min.apply(null, lngs), maxLng = Math.max.apply(null, lngs);
+  const midLat = (minLat + maxLat) / 2;
+  const cos = Math.cos(midLat * Math.PI / 180) || 1;
+  const spanX = Math.max((maxLng - minLng) * cos, 1e-9);
+  const spanY = Math.max(maxLat - minLat, 1e-9);
+  const innerW = width - pad * 2;
+  const innerH = height - pad * 2;
+  const scale = Math.min(innerW / spanX, innerH / spanY);
+  const cx = (minLng + maxLng) / 2;
+  const cy = (minLat + maxLat) / 2;
+  const raw = stops.map((s) => ({
+    x: width / 2 + (s.lng - cx) * cos * scale,
+    y: height / 2 - (s.lat - cy) * scale,
+  }));
+  // 같은 자리나 화면에서 겹치는 지점은 작은 원형으로 흩어 번호가 가려지지 않게 한다.
+  const grouped = new Array(raw.length).fill(false);
+  for (let i = 0; i < raw.length; i++) {
+    if (grouped[i]) continue;
+    const group = [i];
+    grouped[i] = true;
+    for (let j = i + 1; j < raw.length; j++) {
+      if (grouped[j]) continue;
+      if (Math.hypot(raw[i].x - raw[j].x, raw[i].y - raw[j].y) < 18) {
+        group.push(j);
+        grouped[j] = true;
+      }
+    }
+    if (group.length > 1) {
+      const gx0 = group.reduce((sum, k) => sum + raw[k].x, 0) / group.length;
+      const gy0 = group.reduce((sum, k) => sum + raw[k].y, 0) / group.length;
+      const radius = group.length === 2 ? 11 : 14;
+      const gx = Math.min(width - 12 - radius, Math.max(12 + radius, gx0));
+      const gy = Math.min(height - 12 - radius, Math.max(12 + radius, gy0));
+      group.forEach((k, idx) => {
+        const ang = -Math.PI / 2 + (2 * Math.PI * idx) / group.length;
+        raw[k] = { x: gx + Math.cos(ang) * radius, y: gy + Math.sin(ang) * radius };
+      });
+    }
+  }
+  return raw;
+}
+
+function renderRouteMiniMap(stops) {
+  if (!stops || stops.length < 2) {
+    routeMapWrap.style.display = 'none';
+    routeSvg.innerHTML = '';
+    return;
+  }
+  routeMapWrap.style.display = 'block';
+  routeSvgWrap.style.display = 'block';
+  const W = 320, H = 78, PAD = 15;
+  const pts = projectRoutePoints(stops, W, H, PAD);
+  const pointStr = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  let out = '';
+  out += `<polyline class="route-line-outline" points="${pointStr}" fill="none" stroke="#4A3603" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>`;
+  out += `<polyline class="route-line" points="${pointStr}" fill="none" stroke="#FACC15" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>`;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i];
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    const ang = Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI;
+    out += `<polygon class="route-arrow" points="0,-4.5 8,0 0,4.5" fill="#1A140B" transform="translate(${mx.toFixed(1)},${my.toFixed(1)}) rotate(${ang.toFixed(1)})"/>`;
+  }
+  stops.forEach((s, i) => {
+    const p = pts[i];
+    const active = s.id === selectedStopId;
+    const tip = `${i + 1}. ${s.time_str || ''} ${s.place_name || s.memo || ''}`.trim();
+    out += `
+      <g class="route-node ${active ? 'active' : ''}" data-stop-id="${escapeHtml(s.id)}" data-order="${i + 1}" role="button" tabindex="0" aria-label="${escapeHtml(tip)}">
+        <title>${escapeHtml(tip)}</title>
+        <circle class="route-node-hit" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="15"></circle>
+        <circle class="route-node-dot" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="9.5"></circle>
+        <text class="route-node-num" x="${p.x.toFixed(1)}" y="${p.y.toFixed(1)}" text-anchor="middle" dominant-baseline="central">${i + 1}</text>
+      </g>`;
+  });
+  routeSvg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  routeSvg.innerHTML = out;
+  routeSvg.querySelectorAll('.route-node').forEach((node) => {
+    node.addEventListener('click', () => selectStop(node.dataset.stopId));
+    node.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        selectStop(node.dataset.stopId);
+      }
+    });
+  });
+}
+
+function updateRouteLinks(stops) {
+  const stop = stops.find((s) => s.id === selectedStopId) || stops[0];
+  if (!stop) return;
+  const coord = `${stop.lat.toFixed(6)},${stop.lng.toFixed(6)}`;
+  naverLink.setAttribute('href', `https://map.naver.com/p/search/${coord}`);
+  const toCoord = (s) => `${s.lat.toFixed(6)},${s.lng.toFixed(6)}`;
+  if (stops.length >= 2) {
+    const origin = toCoord(stops[0]);
+    const destination = toCoord(stops[stops.length - 1]);
+    const midCoords = stops.slice(1, -1).map(toCoord).join('|');
+    googleLink.setAttribute('href', `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${destination}&waypoints=${midCoords}&travelmode=driving`);
+    googleLink.textContent = '구글맵 차량 동선';
+  } else {
+    googleLink.setAttribute('href', `https://www.google.com/maps/search/?api=1&query=${coord}`);
+    googleLink.textContent = '구글 지도로 열기';
+  }
+  routeCurrent.textContent = `${stop.time_str || ''} ${stop.place_name || stop.memo || ''}`.trim();
+}
+
+/* ── 오늘 탭: 손글씨 일기장 ───────────────────────────────── */
+
+function renderJournal() {
+  const kDate = store.formatKoreanDate(currentDate);
+  const moments = store.getMoments(currentDate);
+  const entry = store.getEntry(currentDate);
+  const weatherHtml = weatherBlockHtml(store.getWeather(currentDate));
+
+  // 1) 직접 수정 중
+  if (editingEntry && entry) {
+    journalContent.innerHTML = `
+      <div class="journal-top">
+        <span class="journal-date">${kDate}</span>
+        ${entry.mood ? `<span class="journal-mood">${escapeHtml(entry.mood)}</span>` : ''}
+      </div>
+      ${weatherHtml}
+      <div class="journal-edit">
+        <input type="text" class="paper-input title-input" id="editEntryTitle" maxlength="80" value="${escapeHtml(entry.title || '')}" placeholder="일기 제목" aria-label="일기 제목">
+        <textarea class="paper-textarea" id="editEntryBody" maxlength="4000" placeholder="오늘 하루를 적어 보세요" aria-label="일기 본문">${escapeHtml(entry.body || '')}</textarea>
+      </div>
+      <div class="journal-footer">
+        <button class="paper-btn" id="cancelEntryEditBtn" type="button">취소</button>
+        <button class="paper-btn primary" id="saveEntryEditBtn" type="button">저장</button>
+      </div>`;
+    $('cancelEntryEditBtn').addEventListener('click', () => { editingEntry = false; renderJournal(); });
+    $('saveEntryEditBtn').addEventListener('click', () => {
+      const title = $('editEntryTitle').value.trim();
+      const body = $('editEntryBody').value.trim();
+      if (!title && !body) { showToast('제목이나 본문을 적어 주세요'); return; }
+      try {
+        store.saveEntry(currentDate, {
+          ...entry,
+          title: title || store.formatKoreanDate(currentDate),
+          body,
+          source: 'manual',
+        });
+        editingEntry = false;
+        renderJournal();
+        renderDateStrip();
+        showToast('일기를 저장했어요');
+      } catch (e) {
+        showToast(storageErrorMessage(e));
+      }
+    });
+    return;
+  }
+
+  // 2) 일기가 있을 때
+  if (entry) {
+    const inlinePhotos = moments.length ? `
+      <div class="journal-photos-inline">
+        ${moments.map((m) => `
+          <div class="polaroid-mini">
+            <img src="${m.photo}" alt="">
+            <div class="cap">${escapeHtml(m.memo || m.time_str)}</div>
+          </div>`).join('')}
+      </div>` : '';
+
+    const rewriteButtons = confirmRewrite
+      ? `<button class="paper-btn confirm-danger" id="confirmRewriteBtn" type="button">정말 다시 쓸까요?</button>
+         <button class="paper-btn" id="cancelRewriteBtn" type="button">취소</button>`
+      : `<button class="paper-btn" id="rewriteBtn" type="button">✨ 다시 쓰기</button>`;
+
+    const deleteButtons = confirmDeleteEntry
+      ? `<button class="paper-btn confirm-danger" id="confirmDeleteEntryBtn" type="button">정말 지울까요?</button>
+         <button class="paper-btn" id="cancelDeleteEntryBtn" type="button">취소</button>`
+      : `<button class="paper-btn danger" id="deleteEntryBtn" type="button">삭제</button>`;
+
+    journalContent.innerHTML = `
+      <div class="journal-top">
+        <span class="journal-date">${kDate}</span>
+        ${entry.mood ? `<span class="journal-mood">${escapeHtml(entry.mood)}</span>` : ''}
+      </div>
+      ${weatherHtml}
+      <h2 class="journal-title">${escapeHtml(entry.title)}</h2>
+      ${inlinePhotos}
+      <div class="journal-body">${escapeHtml(entry.body)}</div>
+      ${entry.source === 'local-draft' ? '<div class="journal-note">지금은 사진의 시간·장소·날씨·메모만으로 초안을 만들었어요. 사진 속을 직접 읽는 AI 일기는 서버가 연결되면 켜져요.</div>' : ''}
+      <div class="journal-footer">
+        <button class="paper-btn" id="editEntryBtn" type="button">✎ 직접 수정</button>
+        ${rewriteButtons}
+        <button class="paper-btn" id="shareEntryBtn" type="button">🖼 필름 스트립 저장</button>
+        ${deleteButtons}
+      </div>`;
+
+    $('editEntryBtn').addEventListener('click', () => {
+      editingEntry = true;
+      confirmRewrite = false;
+      confirmDeleteEntry = false;
+      renderJournal();
+    });
+    if (confirmRewrite) {
+      $('confirmRewriteBtn').addEventListener('click', () => generateDraft());
+      $('cancelRewriteBtn').addEventListener('click', () => { confirmRewrite = false; renderJournal(); });
+    } else {
+      $('rewriteBtn').addEventListener('click', () => {
+        if (moments.length === 0) { showToast('사진이 있어야 일기를 다시 쓸 수 있어요'); return; }
+        confirmRewrite = true;
+        confirmDeleteEntry = false;
+        renderJournal();
+      });
+    }
+    $('shareEntryBtn').addEventListener('click', saveFilmStrip);
+    if (confirmDeleteEntry) {
+      $('confirmDeleteEntryBtn').addEventListener('click', () => {
+        try {
+          store.deleteEntry(currentDate);
+          confirmDeleteEntry = false;
+          renderJournal();
+          renderDateStrip();
+          showToast('일기를 지웠어요');
+        } catch (e) {
+          showToast('지우지 못했어요');
+        }
+      });
+      $('cancelDeleteEntryBtn').addEventListener('click', () => { confirmDeleteEntry = false; renderJournal(); });
+    } else {
+      $('deleteEntryBtn').addEventListener('click', () => {
+        confirmDeleteEntry = true;
+        confirmRewrite = false;
+        renderJournal();
+      });
+    }
+    return;
+  }
+
+  // 3) 사진은 있는데 일기가 아직 없을 때
+  if (moments.length > 0) {
+    journalContent.innerHTML = `
+      <div class="journal-top">
+        <span class="journal-date">${kDate}</span>
+        <span class="journal-mood">사진 ${moments.length}장 대기 중</span>
+      </div>
+      ${weatherHtml}
+      <div class="journal-empty">
+        <div class="journal-empty-title">오늘의 컷이 모였어요</div>
+        <div class="journal-empty-desc">버튼을 누르면 그날의 시간·장소·날씨와 적어 둔 메모를 읽고, 이 종이 위에 손글씨 일기 초안을 적어 드려요.</div>
+      </div>
+      <div class="journal-footer">
+        <button class="paper-btn primary" id="draftBtn" type="button">✨ 일기 초안 만들기</button>
+      </div>
+      <div class="journal-note">지금은 사진의 시간·장소·날씨·메모만으로 초안을 써요. 사진 속을 직접 읽는 AI 일기는 서버가 연결되면 켜져요.</div>`;
+    $('draftBtn').addEventListener('click', () => generateDraft());
+    return;
+  }
+
+  // 4) 아무것도 없을 때
+  journalContent.innerHTML = `
+    <div class="journal-top">
+      <span class="journal-date">${kDate}</span>
+      <span class="journal-mood">기록 전</span>
+    </div>
+    ${weatherHtml}
+    <div class="journal-empty">
+      <div class="journal-empty-title">오늘 첫 컷을 남겨보세요</div>
+      <div class="journal-empty-desc">위 필름 칸에서 사진을 고르면 오늘의 기록이 시작돼요. 하루 최대 10컷까지 올릴 수 있어요.</div>
+      <div><button class="paper-btn primary" id="emptyUploadBtn" type="button">📷 첫 사진 올리기</button></div>
+    </div>`;
+  $('emptyUploadBtn').addEventListener('click', () => photoInput.click());
+}
+
+function generateDraft() {
+  const moments = store.getMoments(currentDate);
+  if (!moments.length) { showToast('사진을 먼저 올려 주세요'); return; }
+  const settings = store.getSettings();
+  const weather = store.getWeather(currentDate);
+  const prev = store.getEntry(currentDate);
+  const draft = buildLocalDraft({
+    date: currentDate,
+    moments,
+    weather,
+    tone: settings.tone,
+    avoid: prev ? prev.body : '',
+  });
+  try {
+    store.saveEntry(currentDate, { ...draft, source: 'local-draft' });
+  } catch (e) {
+    showToast(storageErrorMessage(e));
+    return;
+  }
+  confirmRewrite = false;
+  confirmDeleteEntry = false;
+  editingEntry = false;
+  renderJournal();
+  renderDateStrip();
+  showToast(prev ? '일기를 다시 썼어요' : '일기 초안을 만들었어요');
+}
+
+/* ── 오늘 탭: 필름 스트립 이미지 저장 (Canvas) ────────────── */
+
+function roundedRectPath(ctx, x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+function wrapCanvasText(ctx, text, maxWidth) {
+  const paragraphs = String(text || '').split('\n');
+  const lines = [];
+  for (const para of paragraphs) {
+    if (!para.trim()) { lines.push(''); continue; }
+    const words = para.trim().split(/\s+/);
+    let line = '';
+    for (const word of words) {
+      const test = line ? `${line} ${word}` : word;
+      if (ctx.measureText(test).width <= maxWidth) { line = test; continue; }
+      if (line) { lines.push(line); line = ''; }
+      let chunk = '';
+      for (const ch of word) {
+        if (ctx.measureText(chunk + ch).width <= maxWidth) chunk += ch;
+        else { if (chunk) lines.push(chunk); chunk = ch; }
+      }
+      line = chunk;
+    }
+    if (line) lines.push(line);
+  }
+  return lines;
+}
+
+function fitCanvasText(ctx, text, maxWidth) {
+  let t = String(text || '');
+  if (ctx.measureText(t).width <= maxWidth) return t;
+  while (t.length > 1 && ctx.measureText(`${t}…`).width > maxWidth) t = t.slice(0, -1);
+  return `${t}…`;
+}
+
+async function renderShareCard({ date, entry, moments, weather }) {
+  try {
+    await Promise.all([
+      document.fonts.load('700 46px Hahmlet'),
+      document.fonts.load('400 40px "Nanum Pen Script"'),
+      document.fonts.load('600 24px "JetBrains Mono"'),
+      document.fonts.load('600 24px "Pretendard Variable"'),
+    ]);
+  } catch (e) { /* 글꼴이 없으면 기본 글꼴로 그린다 */ }
+
+  const W = 1080, H = 1920;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  // 배경 (다크룸)
+  const bgGrad = ctx.createRadialGradient(W * 0.5, H * 0.16, 60, W * 0.5, H * 0.16, H * 0.9);
+  bgGrad.addColorStop(0, '#242938');
+  bgGrad.addColorStop(1, '#14161B');
+  ctx.fillStyle = bgGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  // 필름 스트립
+  const stripX = 40, stripY = 70, stripW = W - 80;
+  const photos = moments.slice(0, 10);
+  const perRow = Math.min(5, Math.max(2, photos.length || 2));
+  const rows = Math.ceil((photos.length || 1) / perRow);
+  const padX = 26, gap = 14;
+  const cellW = (stripW - padX * 2 - gap * (perRow - 1)) / perRow;
+  const cellH = cellW * 4 / 3;
+  const cellMetaH = 34;
+  const sprocket = 34;
+  const rowH = cellH + cellMetaH + gap;
+  const stripH = sprocket + 14 + rows * rowH - gap + 14 + sprocket;
+
+  roundedRectPath(ctx, stripX, stripY, stripW, stripH, 28);
+  ctx.fillStyle = '#1A1D24';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(232,168,73,0.38)';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // 퍼포레이션
+  ctx.fillStyle = '#0C0E12';
+  const holeW = 26, holeH = 16, holeGap = 42;
+  for (let x = stripX + 30; x + holeW <= stripX + stripW - 24; x += holeGap) {
+    roundedRectPath(ctx, x, stripY + 9, holeW, holeH, 4);
+    ctx.fill();
+    roundedRectPath(ctx, x, stripY + stripH - 9 - holeH, holeW, holeH, 4);
+    ctx.fill();
+  }
+
+  const loaded = await Promise.all(photos.map((p) => loadImageEl(p.photo).catch(() => null)));
+  photos.forEach((m, i) => {
+    const r = Math.floor(i / perRow), c = i % perRow;
+    const x = stripX + padX + c * (cellW + gap);
+    const y = stripY + sprocket + 14 + r * rowH;
+    const img = loaded[i];
+    ctx.save();
+    roundedRectPath(ctx, x, y, cellW, cellH, 10);
+    ctx.clip();
+    ctx.fillStyle = '#0B0C10';
+    ctx.fillRect(x, y, cellW, cellH);
+    if (img && img.naturalWidth) {
+      const scale = Math.max(cellW / img.naturalWidth, cellH / img.naturalHeight);
+      const dw = img.naturalWidth * scale, dh = img.naturalHeight * scale;
+      ctx.drawImage(img, x + (cellW - dw) / 2, y + (cellH - dh) / 2, dw, dh);
+    }
+    ctx.restore();
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#E8A849';
+    ctx.font = '700 20px "JetBrains Mono", monospace';
+    ctx.fillText(String(i + 1).padStart(2, '0'), x + 2, y + cellH + 7);
+    ctx.fillStyle = '#9BA1AE';
+    ctx.font = '600 18px "Pretendard Variable", sans-serif';
+    const cap = `${m.time_str}${m.memo ? ' · ' + m.memo : ''}`;
+    ctx.fillText(fitCanvasText(ctx, cap, cellW - 44), x + 36, y + cellH + 9);
+  });
+
+  // 종이 카드
+  const paperX = 56, paperY = stripY + stripH + 44, paperW = W - 112, paperH = H - paperY - 64;
+  ctx.save();
+  ctx.shadowColor = 'rgba(0,0,0,0.5)';
+  ctx.shadowBlur = 40;
+  ctx.shadowOffsetY = 16;
+  roundedRectPath(ctx, paperX, paperY, paperW, paperH, 34);
+  ctx.fillStyle = '#FAF6EC';
+  ctx.fill();
+  ctx.restore();
+
+  ctx.save();
+  roundedRectPath(ctx, paperX, paperY, paperW, paperH, 34);
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(110, 96, 74, 0.14)';
+  ctx.lineWidth = 2;
+  for (let y = paperY + 250; y < paperY + paperH - 70; y += 54) {
+    ctx.beginPath();
+    ctx.moveTo(paperX, y);
+    ctx.lineTo(paperX + paperW, y);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  const left = paperX + 48, maxTextW = paperW - 96;
+  let cy = paperY + 54;
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = '#6C655B';
+  ctx.font = '600 24px "JetBrains Mono", monospace';
+  ctx.fillText(store.formatKoreanDate(date), left, cy);
+  cy += 52;
+
+  if (weather && weather.summary_line) {
+    ctx.font = '600 25px "Pretendard Variable", sans-serif';
+    const label = fitCanvasText(ctx, weather.summary_line, maxTextW - 36);
+    const tw = ctx.measureText(label).width + 32;
+    roundedRectPath(ctx, left, cy, tw, 46, 23);
+    ctx.fillStyle = 'rgba(110, 96, 74, 0.12)';
+    ctx.fill();
+    ctx.fillStyle = '#4F463A';
+    ctx.fillText(label, left + 16, cy + 8);
+    cy += 66;
+  }
+
+  if (entry) {
+    ctx.fillStyle = '#1F1D19';
+    ctx.font = '700 46px Hahmlet, serif';
+    const titleLines = wrapCanvasText(ctx, entry.title, maxTextW).slice(0, 2);
+    for (const t of titleLines) {
+      ctx.fillText(t, left, cy);
+      cy += 60;
+    }
+    cy += 16;
+    ctx.fillStyle = '#26231D';
+    ctx.font = '400 40px "Nanum Pen Script", cursive';
+    const bodyLine = 50;
+    const remaining = (paperY + paperH - 96) - cy;
+    const maxLines = Math.max(1, Math.floor(remaining / bodyLine));
+    const bodyLines = wrapCanvasText(ctx, entry.body, maxTextW);
+    const shown = bodyLines.slice(0, maxLines);
+    if (bodyLines.length > maxLines && shown.length) {
+      shown[shown.length - 1] = `${fitCanvasText(ctx, shown[shown.length - 1], maxTextW - 30)}`;
+    }
+    for (const line of shown) {
+      ctx.fillText(line, left, cy);
+      cy += bodyLine;
+    }
+  } else if (photos.length) {
+    ctx.fillStyle = '#6C655B';
+    ctx.font = '600 30px "Pretendard Variable", sans-serif';
+    ctx.fillText(`사진 ${photos.length}컷을 남긴 날`, left, cy + 10);
+  }
+
+  ctx.fillStyle = '#8A7F6E';
+  ctx.font = '600 22px "Pretendard Variable", sans-serif';
+  ctx.fillText('오늘의 필름 일기', left, paperY + paperH - 62);
+  ctx.textAlign = 'right';
+  ctx.fillText(`${photos.length} CUTS`, paperX + paperW - 48, paperY + paperH - 62);
+  ctx.textAlign = 'left';
+
+  return canvas;
+}
+
+async function saveFilmStrip() {
+  const entry = store.getEntry(currentDate);
+  const moments = store.getMoments(currentDate);
+  if (!entry && !moments.length) { showToast('저장할 기록이 없어요'); return; }
+  showToast('필름 스트립을 만들고 있어요…');
+  try {
+    const canvas = await renderShareCard({ date: currentDate, entry, moments, weather: store.getWeather(currentDate) });
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) { showToast('이미지를 만들지 못했어요'); return; }
+    const filename = `film-diary-${currentDate}.png`;
+    const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent || '');
+    if (isIOS && navigator.canShare) {
+      const file = new File([blob], filename, { type: 'image/png' });
+      if (navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file], title: '오늘의 필름 일기' });
+          showToast('공유 창에서 사진에 저장하거나 보낼 수 있어요');
+          return;
+        } catch (e) {
+          if (e && e.name === 'AbortError') return;
+        }
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 8000);
+    showToast('필름 스트립 이미지를 저장했어요');
+  } catch (e) {
+    showToast('이미지를 만들지 못했어요');
+  }
+}
+
+/* ── 오늘 탭: 사진 선택 · 한 장 올리기 · 여러 장 한 번에 ──── */
+
+function renderComposerMeta() {
+  const ex = (pendingPhoto && pendingPhoto.meta) || {};
+  const bits = [];
+  if (ex.time && ex.source === 'mtime') bits.push(`🕘 ${ex.time} 파일 시각`);
+  else if (ex.time && ex.source === 'exif') bits.push(`🕘 ${ex.time} 촬영`);
+  else bits.push('🕘 지금 시각으로 기록');
+  if (typeof ex.lat === 'number' && typeof ex.lng === 'number') bits.push('📍 촬영 위치 감지');
+  let html = `<div class="exif-line">${bits.join(' · ')}</div>`;
+  if (ex.date && ex.date !== currentDate) {
+    const dateChipLabel = ex.source === 'mtime' ? '파일 날짜' : '촬영일';
+    html += `<div class="exif-date-choice">
+      <button type="button" class="exif-chip ${pendingDateMode === 'exif' ? 'active' : ''}" data-date-mode="exif">${dateChipLabel} ${ex.date.slice(5).replace('-', '.')}</button>
+      <button type="button" class="exif-chip ${pendingDateMode === 'view' ? 'active' : ''}" data-date-mode="view">보던 날 ${currentDate.slice(5).replace('-', '.')}</button>
+    </div>`;
+  }
+  composerExif.innerHTML = html;
+  composerExif.querySelectorAll('.exif-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      pendingDateMode = chip.dataset.dateMode;
+      renderComposerMeta();
+    });
+  });
+}
+
+async function resolvePlaceForMoment(m) {
+  if (!m || typeof m.lat !== 'number' || typeof m.lng !== 'number' || m.place_name) return;
+  const name = await store.reverseGeocode(m.lat, m.lng);
+  if (!name) return;
+  try {
+    store.updateMoment(m.id, { place_name: name });
+    if (currentDate === m.date) {
+      renderFrames();
+      renderRoute();
+      if (!editingEntry) renderJournal();
+      ensureWeather(m.date);
+    }
+  } catch (e) { /* 이름을 못 붙여도 괜찮다 */ }
+}
+
+function setUploadProgress(index, total) {
+  if (!total) {
+    uploadProgress.classList.remove('open');
+    uploadProgressText.textContent = '';
+    uploadProgressFill.style.width = '0%';
+    return;
+  }
+  uploadProgressText.textContent = `올리는 중 (${index + 1}/${total})…`;
+  uploadProgressFill.style.width = `${Math.round((index / total) * 100)}%`;
+  uploadProgress.classList.add('open');
+}
+
+function fileSignature(f) {
+  return [f.name || '', f.size || 0, f.lastModified || 0].join('|');
+}
+
+async function uploadBatch(files) {
+  const viewedDate = currentDate;
+  try {
+    pendingPhoto = null;
+    pendingDateMode = 'view';
+    composer.classList.remove('open');
+
+    const planned = [];
+    const counts = {};
+    for (let idx = 0; idx < files.length; idx++) {
+      const file = files[idx];
+      let ex = {};
+      try {
+        const buf = await file.arrayBuffer();
+        ex = extractPhotoMeta(file, buf);
+      } catch (e) {
+        ex = extractPhotoMeta(file, null);
+      }
+      const targetDate = ex && ex.date ? ex.date : currentDate;
+      const used = Object.prototype.hasOwnProperty.call(counts, targetDate)
+        ? counts[targetDate]
+        : store.countMoments(targetDate);
+      if (used >= store.MAX_CUTS_PER_DAY) continue;
+      counts[targetDate] = used + 1;
+      planned.push({ file, ex, targetDate, timeStr: ex.time || nowTimeStr(), order: idx });
+    }
+    const skipped = files.length - planned.length;
+
+    if (!planned.length) {
+      showToast(`하루 ${store.MAX_CUTS_PER_DAY}컷까지라 더 올릴 수 없어요`);
+      return;
+    }
+
+    planned.sort((a, b) => {
+      if (a.targetDate !== b.targetDate) return a.targetDate < b.targetDate ? -1 : 1;
+      const d = store.timeToMinutes(a.timeStr) - store.timeToMinutes(b.timeStr);
+      return d !== 0 ? d : a.order - b.order;
+    });
+
+    let failedDecode = 0;
+    let saveErr = null;
+    const items = [];
+    for (let i = 0; i < planned.length; i++) {
+      const item = planned[i];
+      setUploadProgress(i, planned.length);
+      let dataUrl = null;
+      try {
+        dataUrl = await compressPhotoWithRetry(item.file);
+      } catch (e) {
+        failedDecode += 1;
+        uploadProgressFill.style.width = `${Math.round(((i + 1) / planned.length) * 100)}%`;
+        continue;
+      }
+      items.push({
+        date: item.targetDate,
+        time_str: item.timeStr,
+        memo: '',
+        place_name: '',
+        lat: typeof item.ex.lat === 'number' ? item.ex.lat : null,
+        lng: typeof item.ex.lng === 'number' ? item.ex.lng : null,
+        photo: dataUrl,
+        source: item.ex.source || 'now',
+      });
+      uploadProgressFill.style.width = `${Math.round(((i + 1) / planned.length) * 100)}%`;
+    }
+
+    let added = [];
+    if (items.length) {
+      try {
+        added = store.addMoments(items).added;
+      } catch (e) {
+        saveErr = e;
+      }
+    }
+    const uploaded = added.length;
+    const uploadedByDate = {};
+    added.forEach((m) => { uploadedByDate[m.date] = (uploadedByDate[m.date] || 0) + 1; });
+
+    let nextDate = viewedDate;
+    if (uploaded > 0) {
+      if (uploadedByDate[viewedDate]) {
+        nextDate = viewedDate;
+      } else {
+        const dates = Object.keys(uploadedByDate).sort((a, b) => {
+          const diff = uploadedByDate[b] - uploadedByDate[a];
+          return diff !== 0 ? diff : (a < b ? -1 : 1);
+        });
+        nextDate = dates[0];
+      }
+      if (nextDate !== currentDate) { currentDate = nextDate; selectedStopId = null; }
+      renderToday();
+      ensureWeather(currentDate);
+      added.forEach((m) => resolvePlaceForMoment(m));
+    }
+
+    const parts = [];
+    if (uploaded > 0) {
+      const uploadedDates = Object.keys(uploadedByDate).sort();
+      if (uploadedDates.length > 1) {
+        parts.push(`${uploadedDates.map((d) => `${store.shortDateLabel(d)}에 ${uploadedByDate[d]}장`).join(', ')} 올렸어요`);
+        if (nextDate !== viewedDate) parts.push(`${store.shortDateLabel(nextDate)} 화면으로 이동`);
+      } else if (nextDate !== viewedDate) {
+        parts.push(`${store.shortDateLabel(nextDate)}에 ${uploaded}장 올렸어요`);
+      } else if (failedDecode === 0 && skipped === 0) {
+        parts.push(`${uploaded}장 한 번에 올렸어요`);
+      }
+      if (skipped > 0) parts.push(`하루 ${store.MAX_CUTS_PER_DAY}컷 한도라 ${skipped}장은 건너뛰었어요`);
+      if (failedDecode > 0) parts.push(`${failedDecode}장은 사진을 읽지 못했어요`);
+    } else if (saveErr) {
+      parts.push(storageErrorMessage(saveErr));
+    } else if (failedDecode > 0) {
+      parts.push(`${failedDecode}장 사진을 읽지 못했어요 · 아이폰 사파리에서 다시 시도해 주세요`);
+    } else if (skipped > 0) {
+      parts.push(`하루 ${store.MAX_CUTS_PER_DAY}컷까지라 더 올릴 수 없어요`);
+    }
+    showToast(parts.join(' · ') || '사진을 올리지 못했어요');
+  } finally {
+    setUploadProgress(0, 0);
+  }
+}
+
+async function enqueueBatch(files) {
+  if (!batchUploading && batchSeenAt && Date.now() - batchSeenAt > 8000) {
+    batchSeenSignatures = new Set();
+  }
+  const queuedSigs = new Set(batchQueue.map(fileSignature));
+  const fresh = [];
+  for (const f of files) {
+    const sig = fileSignature(f);
+    if (batchSeenSignatures.has(sig) || queuedSigs.has(sig)) continue;
+    queuedSigs.add(sig);
+    batchSeenSignatures.add(sig);
+    fresh.push(f);
+  }
+  if (!fresh.length) return;
+  batchQueue.push(...fresh);
+  if (batchUploading) return;
+  batchUploading = true;
+  try {
+    while (batchQueue.length) {
+      const wave = batchQueue.splice(0, batchQueue.length);
+      await uploadBatch(wave);
+    }
+  } finally {
+    batchUploading = false;
+    batchQueue = [];
+    batchSeenAt = Date.now();
+    photoInput.value = '';
+  }
+}
+
+photoInput.addEventListener('change', async (event) => {
+  const files = event.target.files ? Array.from(event.target.files) : [];
+  if (!files.length) return;
+  if (batchUploading || files.length > 1) {
+    await enqueueBatch(files);
+    return;
+  }
+  const file = files[0];
+  try {
+    let buf = null;
+    try { buf = await file.arrayBuffer(); } catch (e) { buf = null; }
+    const meta = extractPhotoMeta(file, buf);
+    const dataUrl = await compressPhoto(file);
+    pendingPhoto = { dataUrl, meta };
+    pendingDateMode = (meta.date && meta.date !== currentDate) ? 'exif' : 'view';
+    composerImg.src = dataUrl;
+    memoInput.value = '';
+    renderComposerMeta();
+    composer.classList.add('open');
+    memoInput.focus();
+  } catch (e) {
+    showToast('사진을 읽지 못했어요 · 아이폰 사파리에서 다시 시도해 주세요');
+  } finally {
+    photoInput.value = '';
+  }
+});
+
+cancelComposeBtn.addEventListener('click', () => {
+  pendingPhoto = null;
+  pendingDateMode = 'view';
+  composer.classList.remove('open');
+});
+
+saveMomentBtn.addEventListener('click', () => {
+  if (!pendingPhoto) return;
+  const ex = pendingPhoto.meta || {};
+  const targetDate = (pendingDateMode === 'exif' && ex.date) ? ex.date : currentDate;
+  if (store.countMoments(targetDate) >= store.MAX_CUTS_PER_DAY) {
+    showToast(`하루 ${store.MAX_CUTS_PER_DAY}컷까지라 더 올릴 수 없어요`);
+    return;
+  }
+  saveMomentBtn.disabled = true;
+  saveMomentBtn.textContent = '올리는 중…';
+  try {
+    const item = {
+      date: targetDate,
+      time_str: ex.time || nowTimeStr(),
+      memo: memoInput.value.trim(),
+      place_name: '',
+      lat: typeof ex.lat === 'number' ? ex.lat : null,
+      lng: typeof ex.lng === 'number' ? ex.lng : null,
+      photo: pendingPhoto.dataUrl,
+      source: ex.source || 'now',
+    };
+    const res = store.addMoments([item]);
+    if (!res.added.length) {
+      showToast(`하루 ${store.MAX_CUTS_PER_DAY}컷까지라 더 올릴 수 없어요`);
+      return;
+    }
+    const added = res.added[0];
+    pendingPhoto = null;
+    pendingDateMode = 'view';
+    composer.classList.remove('open');
+    if (targetDate !== currentDate) { currentDate = targetDate; selectedStopId = null; }
+    confirmDeleteMomentId = null;
+    renderToday();
+    ensureWeather(currentDate);
+    resolvePlaceForMoment(added);
+    showToast('오늘의 컷이 올라갔어요');
+  } catch (e) {
+    showToast(storageErrorMessage(e));
+  } finally {
+    saveMomentBtn.disabled = false;
+    saveMomentBtn.textContent = '이 컷 올리기';
+  }
+});
+
+/* ── 날짜 불러오기 ─────────────────────────────────────────── */
+
+function renderToday() {
+  datePicker.value = currentDate;
+  renderDateStrip();
+  renderFrames();
+  renderRoute();
+  renderJournal();
+  renderA2HSBanner();
+}
+
+function loadDay(dateStr) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || ''))) return;
+  const seq = ++dayLoadSeq;
+  if (dateStr !== currentDate) {
+    selectedStopId = null;
+    confirmDeleteMomentId = null;
+    confirmDeleteEntry = false;
+    confirmRewrite = false;
+    editingEntry = false;
+    if (pendingPhoto) { pendingPhoto = null; pendingDateMode = 'view'; composer.classList.remove('open'); }
+  }
+  currentDate = dateStr;
+  weatherStatus = store.getWeather(dateStr) ? 'ok' : 'loading';
+  renderToday();
+  ensureWeather(dateStr).then(() => {
+    if (seq === dayLoadSeq && dateStr === currentDate && !editingEntry) renderJournal();
+  });
+}
+
+/* ── 캘린더 탭 ────────────────────────────────────────────── */
+
+function renderCalendar() {
+  const [y, mo] = calMonth.split('-').map(Number);
+  calTitle.textContent = `${y}년 ${mo}월`;
+  const summary = store.getDatesSummary();
+  const map = new Map(summary.map((s) => [s.date, s]));
+  const firstDow = new Date(y, mo - 1, 1).getDay();
+  const daysInMonth = new Date(y, mo, 0).getDate();
+  const today = store.todayStr();
+
+  let html = '';
+  for (let i = 0; i < firstDow; i++) html += '<div class="cal-cell empty"></div>';
+  for (let d = 1; d <= daysInMonth; d++) {
+    const iso = `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const info = map.get(iso);
+    const hasMoments = !!(info && info.count > 0 && info.cover);
+    const hasEntry = !!(info && info.hasEntry);
+    html += `
+      <button class="cal-cell ${iso === today ? 'today' : ''} ${hasMoments ? 'has-photo' : ''} ${hasEntry ? 'has-entry' : ''}" data-cal-date="${iso}" type="button" aria-label="${mo}월 ${d}일${hasEntry ? ' 일기 있음' : ''}">
+        ${hasMoments ? `<img src="${info.cover}" alt="">` : ''}
+        <span class="cal-daynum">${d}</span>
+        ${hasEntry ? '<span class="cal-pen" aria-hidden="true">✎</span>' : ''}
+      </button>`;
+  }
+  calGrid.innerHTML = html;
+  calGrid.querySelectorAll('[data-cal-date]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      loadDay(btn.dataset.calDate);
+      switchTab('today');
+    });
+  });
+  renderSearchResults();
+}
+
+function shiftCalMonth(delta) {
+  const [y, m] = calMonth.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  calMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  renderCalendar();
+}
+
+function highlightText(text, q) {
+  const s = String(text || '');
+  const idx = s.toLowerCase().indexOf(q.toLowerCase());
+  if (idx < 0) return escapeHtml(s);
+  return escapeHtml(s.slice(0, idx)) + '<mark>' + escapeHtml(s.slice(idx, idx + q.length)) + '</mark>' + escapeHtml(s.slice(idx + q.length));
+}
+
+function renderSearchResults() {
+  const q = searchInput.value.trim();
+  if (!q) { searchResults.innerHTML = ''; return; }
+  const results = store.searchRecords(q);
+  if (!results.length) {
+    searchResults.innerHTML = `<div class="search-empty">'${escapeHtml(q)}'에 해당하는 기록이 없어요</div>`;
+    return;
+  }
+  const byDate = new Map();
+  results.forEach((r) => {
+    if (!byDate.has(r.date)) byDate.set(r.date, []);
+    byDate.get(r.date).push(r);
+  });
+  let html = `<div class="search-summary">검색 결과 ${results.length}개</div>`;
+  for (const [date, items] of byDate.entries()) {
+    const shown = items.slice(0, 4);
+    html += `
+      <button class="search-day" data-cal-date="${date}" type="button">
+        <div class="search-day-head">
+          <span class="search-date">${store.formatKoreanDate(date)}</span>
+          <span class="search-more">열어보기 ›</span>
+        </div>
+        ${shown.map((it) => `
+          <div class="search-item">
+            <span class="search-kind">${it.label}</span>
+            <span class="search-text">${highlightText(it.text, q)}</span>
+          </div>`).join('')}
+        ${items.length > 4 ? `<div class="search-item more">+ ${items.length - 4}개 더 있어요</div>` : ''}
+      </button>`;
+  }
+  searchResults.innerHTML = html;
+  searchResults.querySelectorAll('[data-cal-date]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      loadDay(btn.dataset.calDate);
+      switchTab('today');
+    });
+  });
+}
+
+/* ── 설정 탭 ──────────────────────────────────────────────── */
+
+function renderSettings() {
+  const settings = store.getSettings();
+  document.querySelectorAll('.tone-chip').forEach((chip) => {
+    const on = chip.dataset.tone === settings.tone;
+    chip.classList.toggle('active', on);
+    chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  const tone = store.TONES.find((t) => t.id === settings.tone);
+  toneHint.textContent = tone ? `${tone.id} — ${tone.desc}` : '';
+  const stats = store.getStats();
+  storageSummary.textContent = `이 기기에 저장된 기록 · 사진 ${stats.momentCount}컷 · 일기 ${stats.entryCount}편 · 기록한 날 ${stats.dayCount}일`;
+  a2hsStatusText.textContent = isStandalone()
+    ? '지금은 앱처럼 열려 있어요.'
+    : '홈 화면에 추가하면 주소창 없이 앱처럼 열려요.';
+}
+
+/* ── 홈 화면에 추가(A2HS) 안내 ────────────────────────────── */
+
+function renderA2HSBanner() {
+  const settings = store.getSettings();
+  a2hsBanner.hidden = isStandalone() || !!settings.a2hsDismissed;
+}
+
+function openA2HSSheet() {
+  const settings = store.getSettings();
+  const ua = navigator.userAgent || '';
+  const isIOS = /iPhone|iPad|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isAndroid = /Android/i.test(ua);
+  const standalone = isStandalone();
+
+  let html = `
+    <div class="sheet-grab"></div>
+    <h3 class="sheet-title">📲 홈 화면에 추가하기</h3>
+    <p class="sheet-desc">홈 화면에 추가하면 주소창 없이 앱처럼 열려요.</p>`;
+
+  if (standalone) html += '<div class="a2hs-done">이미 앱처럼 열려 있어요 👌</div>';
+  if (deferredPrompt) html += '<button class="btn btn-primary btn-block" id="a2hsInstallBtn" type="button" style="margin-bottom:10px">홈 화면에 추가하기</button>';
+
+  html += `
+    <div class="a2hs-steps ${isIOS || !isAndroid ? '' : 'dim'}">
+      <div class="a2hs-step-title">아이폰 사파리에서</div>
+      <ol class="a2hs-list">
+        <li><span class="step-ico">⬆️</span><span>화면 아래 <b>공유</b> 버튼을 눌러요</span></li>
+        <li><span class="step-ico">➕</span><span>목록에서 <b>홈 화면에 추가</b>를 골라요</span></li>
+        <li><span class="step-ico">✓</span><span>오른쪽 위 <b>추가</b>를 누르면 끝!</span></li>
+      </ol>
+    </div>
+    <div class="a2hs-steps ${isAndroid ? '' : 'dim'}">
+      <div class="a2hs-step-title">안드로이드 크롬에서</div>
+      <ol class="a2hs-list">
+        <li><span class="step-ico">⋮</span><span>오른쪽 위 <b>점 세 개</b> 메뉴를 눌러요</span></li>
+        <li><span class="step-ico">📲</span><span><b>홈 화면에 추가</b> 또는 <b>앱 설치</b>를 골라요</span></li>
+        <li><span class="step-ico">✓</span><span><b>추가</b>를 누르면 끝!</span></li>
+      </ol>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn" id="a2hsNeverBtn" type="button">다시 보지 않기</button>
+      <button class="btn btn-primary" data-sheet-close type="button">좋아요</button>
+    </div>`;
+
+  openSheet(html, () => {
+    const installBtn = $('a2hsInstallBtn');
+    if (installBtn) {
+      installBtn.addEventListener('click', async () => {
+        if (!deferredPrompt) return;
+        deferredPrompt.prompt();
+        try { await deferredPrompt.userChoice; } catch (e) { /* 무시 */ }
+        deferredPrompt = null;
+        closeSheet();
+      });
+    }
+    $('a2hsNeverBtn').addEventListener('click', () => {
+      try { store.updateSettings({ a2hsDismissed: true }); } catch (e) { /* 무시 */ }
+      renderA2HSBanner();
+      renderSettings();
+      closeSheet();
+      showToast('홈 화면 추가 안내를 다시 보여드리지 않을게요');
+    });
+  });
+}
+
+/* ── 약관 모달 ────────────────────────────────────────────── */
+
+function openPrivacySheet() {
+  openSheet(`
+    <div class="sheet-grab"></div>
+    <h3 class="sheet-title">개인정보처리방침</h3>
+    <p class="sheet-desc">미리보기 버전 기준 · 서버가 연결되면 새로 안내해요</p>
+    <div class="sheet-body">
+      <p>지금 오늘의 필름 일기는 서버 없이 <b>내 기기의 브라우저 저장 공간에만</b> 사진·메모·일기를 저장해요. 다른 곳으로 보내지 않아요.</p>
+      <h4>기기에 저장하는 것</h4>
+      <ul>
+        <li>내가 올린 사진, 사진별 메모</li>
+        <li>쓴 일기(제목·본문·기분 한 줄)</li>
+        <li>사진에서 읽은 촬영 시간·위치 좌표(있을 때만)</li>
+        <li>말투 같은 앱 설정</li>
+      </ul>
+      <h4>외부로 보내는 것</h4>
+      <ul>
+        <li>날씨를 불러올 때: 사진의 위치 좌표(없으면 기본 지역 좌표)를 Open-Meteo에 보내요.</li>
+        <li>장소 이름을 찾을 때: 사진의 위치 좌표를 BigDataCloud에 보내요.</li>
+        <li>글꼴을 불러올 때: Google Fonts·jsDelivr에 접속해요. (기록 내용은 보내지 않아요)</li>
+      </ul>
+      <h4>지우고 싶을 때</h4>
+      <p>설정 → 모든 기록 지우기를 누르면 이 기기에 저장된 사진·메모·일기가 모두 지워져요. 브라우저 데이터를 지워도 함께 사라져요.</p>
+      <h4>서버·로그인이 연결되면</h4>
+      <p>계정별 보관, 기기 간 동기화, 회원탈퇴 시 기록과 사진의 영구 삭제 내용을 이 방침에 새로 적어 안내할게요.</p>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn btn-primary" data-sheet-close type="button">닫기</button>
+    </div>`);
+}
+
+function openTermsSheet() {
+  openSheet(`
+    <div class="sheet-grab"></div>
+    <h3 class="sheet-title">이용약관</h3>
+    <p class="sheet-desc">미리보기 버전 기준</p>
+    <div class="sheet-body">
+      <p>오늘의 필름 일기는 사진과 짧은 메모로 하루 일기를 남기는 개인용 앱이에요.</p>
+      <ul>
+        <li>아직 정식 출시 전 미리보기 버전이에요. 기능과 화면이 바뀔 수 있어요.</li>
+        <li>기록은 내 기기의 브라우저에만 저장돼요. 브라우저 데이터를 지우거나 기기를 바꾸면 기록은 이어지지 않아요.</li>
+        <li>로그인, 기기 간 동기화, 사진 속을 직접 읽는 AI 일기는 서버가 연결되면 열려요.</li>
+        <li>지금 일기 초안은 올린 사진의 시간·장소·날씨·메모만으로 만들어요. 사진 속 내용을 지어내지 않아요.</li>
+        <li>다른 사람의 사진이나 글을 올릴 때는 권리를 확인해 주세요.</li>
+      </ul>
+    </div>
+    <div class="sheet-actions">
+      <button class="btn btn-primary" data-sheet-close type="button">닫기</button>
+    </div>`);
+}
+
+/* ── 초기화 · 이벤트 연결 ─────────────────────────────────── */
+
+function init() {
+  // 탭
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
+  // 날짜 이동
+  $('prevDayBtn').addEventListener('click', () => loadDay(store.shiftDate(currentDate, -1)));
+  $('nextDayBtn').addEventListener('click', () => loadDay(store.shiftDate(currentDate, 1)));
+  $('todayBtn').addEventListener('click', () => loadDay(store.todayStr()));
+  datePicker.addEventListener('change', () => { if (datePicker.value) loadDay(datePicker.value); });
+
+  // 홈 화면에 추가
+  $('a2hsOpenBtn').addEventListener('click', openA2HSSheet);
+  $('a2hsOpenBtn2').addEventListener('click', openA2HSSheet);
+  $('a2hsCloseBtn').addEventListener('click', () => {
+    try { store.updateSettings({ a2hsDismissed: true }); } catch (e) { /* 무시 */ }
+    renderA2HSBanner();
+    renderSettings();
+    showToast('홈 화면 추가 안내를 다시 보여드리지 않을게요');
+  });
+
+  // 캘린더
+  $('calPrev').addEventListener('click', () => shiftCalMonth(-1));
+  $('calNext').addEventListener('click', () => shiftCalMonth(1));
+  searchInput.addEventListener('input', renderSearchResults);
+
+  // 설정: 말투
+  document.querySelectorAll('.tone-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      try {
+        store.updateSettings({ tone: chip.dataset.tone });
+      } catch (e) {
+        showToast('설정을 저장하지 못했어요');
+        return;
+      }
+      renderSettings();
+      showToast(`일기 말투를 '${withRo(chip.dataset.tone)}' 바꿨어요`);
+    });
+  });
+
+  // 설정: 로그인 미리보기
+  document.querySelectorAll('[data-login]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      showToast('로그인은 아직 준비 중이에요 · 지금은 이 기기에만 저장돼요');
+    });
+  });
+
+  // 설정: 샘플 하루
+  $('seedSampleBtn').addEventListener('click', () => {
+    try {
+      const res = store.seedSampleDay();
+      if (!res.seeded || !res.date) {
+        showToast('샘플을 넣을 빈 날이 없어요');
+        return;
+      }
+      calMonth = res.date.slice(0, 7);
+      loadDay(res.date);
+      switchTab('today');
+      showToast('샘플 하루를 불러왔어요');
+    } catch (e) {
+      showToast(storageErrorMessage(e));
+    }
+  });
+
+  // 설정: 모든 기록 지우기 (페이지 안 확인 시트)
+  $('resetAllBtn').addEventListener('click', () => {
+    openSheet(`
+      <div class="sheet-grab"></div>
+      <h3 class="sheet-title">모든 기록을 지울까요?</h3>
+      <p class="sheet-desc">이 기기에 저장된 사진·메모·일기가 모두 사라져요. 되돌릴 수 없어요.</p>
+      <div class="sheet-actions">
+        <button class="btn" data-sheet-close type="button">취소</button>
+        <button class="btn btn-danger-solid" id="confirmResetBtn" type="button">지우기</button>
+      </div>`, () => {
+      $('confirmResetBtn').addEventListener('click', () => {
+        try {
+          store.resetAll();
+        } catch (e) {
+          showToast('지우지 못했어요');
+          return;
+        }
+        editingEntry = false;
+        confirmRewrite = false;
+        confirmDeleteEntry = false;
+        confirmDeleteMomentId = null;
+        pendingPhoto = null;
+        closeSheet();
+        currentDate = store.todayStr();
+        calMonth = currentDate.slice(0, 7);
+        weatherStatus = 'idle';
+        loadDay(currentDate);
+        renderSettings();
+        showToast('모든 기록을 지웠어요');
+      });
+    });
+  });
+
+  // 설정: 약관
+  $('privacyBtn').addEventListener('click', openPrivacySheet);
+  $('termsBtn').addEventListener('click', openTermsSheet);
+
+  // 설치 프롬프트 (안드로이드 크롬)
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredPrompt = null;
+    renderA2HSBanner();
+    renderSettings();
+    showToast('홈 화면에 추가했어요');
+  });
+
+  // 서비스 워커
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => { /* 오프라인 캐시는 있으면 좋은 것 */ });
+    });
+  }
+
+  // 시작 화면
+  const hash = (location.hash || '').replace('#', '');
+  const startTab = ['calendar', 'settings'].includes(hash) ? hash : 'today';
+  renderSettings();
+  loadDay(currentDate);
+  switchTab(startTab, { initial: true });
+
+  // 첫 방문: 홈 화면에 추가 안내 시트를 한 번만 살짝 띄운다
+  const settings = store.getSettings();
+  let autoSeen = false;
+  try { autoSeen = sessionStorage.getItem('fd.a2hs.auto') === '1'; } catch (e) { /* 사파리 프라이빗 등 */ }
+  if (!isStandalone() && !settings.a2hsDismissed && !autoSeen) {
+    setTimeout(() => {
+      if (activeTab === 'today' && !isSheetOpen()) {
+        try { sessionStorage.setItem('fd.a2hs.auto', '1'); } catch (e) { /* 무시 */ }
+        openA2HSSheet();
+      }
+    }, 1400);
+  }
+}
+
+init();
