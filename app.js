@@ -60,11 +60,12 @@ const routeTitle = $('routeTitle');
 const routeCount = $('routeCount');
 const routeBar = $('routeBar');
 const routeMapWrap = $('routeMapWrap');
+const routeCanvasWrap = $('routeCanvasWrap');
+const routeCanvas = $('routeCanvas');
+const routeAttrib = $('routeAttrib');
 const routeSvgWrap = $('routeSvgWrap');
 const routeSvg = $('routeSvg');
 const routeCurrent = $('routeCurrent');
-const naverLink = $('naverLink');
-const googleLink = $('googleLink');
 
 const a2hsBanner = $('a2hsBanner');
 const a2hsStatusText = $('a2hsStatusText');
@@ -558,6 +559,7 @@ function switchTab(name, { initial = false } = {}) {
   });
   if (name === 'calendar') renderCalendar();
   if (name === 'settings') renderSettings();
+  if (name === 'today') refreshRouteMap();
   try { history.replaceState(null, '', `#${name}`); } catch (e) { /* file:// 등 */ }
   if (!initial) window.scrollTo(0, 0);
 }
@@ -822,6 +824,8 @@ function renderRoute() {
     routeCard.style.display = 'none';
     routeBar.innerHTML = '';
     routeSvg.innerHTML = '';
+    routeMapSeq++;
+    routeMapState = null;
     selectedStopId = null;
     return;
   }
@@ -845,8 +849,8 @@ function renderRoute() {
   routeBar.querySelectorAll('.route-stop').forEach((btn) => {
     btn.addEventListener('click', () => selectStop(btn.dataset.stopId));
   });
-  renderRouteMiniMap(stops);
-  updateRouteLinks(stops);
+  updateRouteCurrent(stops);
+  renderRouteMap(stops);
 }
 
 function selectStop(id) {
@@ -858,7 +862,8 @@ function selectStop(id) {
   routeSvg.querySelectorAll('.route-node').forEach((node) => {
     node.classList.toggle('active', node.dataset.stopId === id);
   });
-  updateRouteLinks(geoStops());
+  updateRouteCurrent(geoStops());
+  if (routeMapState && routeMapState.ok) paintRouteMap();
 }
 
 // 위경도 비율을 유지해 SVG 박스 안에 투영한다(북쪽=위, 동쪽=오른쪽).
@@ -908,8 +913,9 @@ function projectRoutePoints(stops, width, height, pad) {
   return raw;
 }
 
-function renderRouteMiniMap(stops) {
-  if (!stops || stops.length < 2) {
+// 지도 타일을 못 불러왔을 때(오프라인 등) 쓰는 예전 모눈 격자 SVG 동선.
+function renderRouteSvg(stops) {
+  if (!stops || !stops.length) {
     routeMapWrap.style.display = 'none';
     routeSvg.innerHTML = '';
     return;
@@ -953,23 +959,327 @@ function renderRouteMiniMap(stops) {
   });
 }
 
-function updateRouteLinks(stops) {
-  const stop = stops.find((s) => s.id === selectedStopId) || stops[0];
-  if (!stop) return;
-  const coord = `${stop.lat.toFixed(6)},${stop.lng.toFixed(6)}`;
-  naverLink.setAttribute('href', `https://map.naver.com/p/search/${coord}`);
-  const toCoord = (s) => `${s.lat.toFixed(6)},${s.lng.toFixed(6)}`;
-  if (stops.length >= 2) {
-    const origin = toCoord(stops[0]);
-    const destination = toCoord(stops[stops.length - 1]);
-    const midCoords = stops.slice(1, -1).map(toCoord).join('|');
-    googleLink.setAttribute('href', `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${destination}&waypoints=${midCoords}&travelmode=driving`);
-    googleLink.textContent = '구글맵 차량 동선';
-  } else {
-    googleLink.setAttribute('href', `https://www.google.com/maps/search/?api=1&query=${coord}`);
-    googleLink.textContent = '구글 지도로 열기';
+function updateRouteCurrent(stops) {
+  const list = stops || [];
+  const stop = list.find((s) => s.id === selectedStopId) || list[0];
+  routeCurrent.textContent = stop ? `${stop.time_str || ''} ${stop.place_name || stop.memo || ''}`.trim() : '';
+}
+
+/* ── 실제 지도 이미지 위의 동선 (OpenStreetMap 타일 · API 키 없음) ──
+   타일을 캔버스 한 장에 합성해 모노 페이퍼 그리드 톤의 밝은 회색 지도로 눕히고,
+   그 위에 차콜 경로선·방향 화살표·번호 핀을 얹는다.
+   타일을 못 받으면(오프라인 등) 모눈 격자 SVG 동선(renderRouteSvg)으로 내려간다. */
+
+const ROUTE_TILE_SIZE = 256;
+const ROUTE_TILE_URL = (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+const ROUTE_MAP_HEIGHT = 190;       // CSS px
+const routeTileCache = new Map();   // url → Promise<HTMLImageElement | null>
+let routeMapSeq = 0;
+let routeMapState = null;           // { ok, W, H, dpr, tiles, points, hits }
+let routeMapRedrawTimer = null;
+
+// 위경도 → 웹 메르카토르(EPSG:3857) 정규화 좌표(0~1)
+function mercatorNorm(lat, lng) {
+  const cl = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const s = Math.sin(cl * Math.PI / 180);
+  return { x: (lng + 180) / 360, y: 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI) };
+}
+
+// 하루의 정차 지점이 화면 안에 다 들어오는 가장 큰 줌(타일 256px 기준)을 고른다.
+function fitRouteZoom(normPts, W, H, pad, dpr) {
+  const xs = normPts.map((p) => p.x);
+  const ys = normPts.map((p) => p.y);
+  const spanX = Math.max(...xs) - Math.min(...xs);
+  const spanY = Math.max(...ys) - Math.min(...ys);
+  const hi = dpr >= 2 ? 1 : 0;
+  const maxZ = 16 + hi;
+  const minZ = 5;
+  if (spanX < 1e-9 && spanY < 1e-9) return 15 + hi;
+  for (let z = maxZ; z > minZ; z--) {
+    const world = ROUTE_TILE_SIZE * Math.pow(2, z);
+    if (spanX * world <= W - pad * 2 && spanY * world <= H - pad * 2) return z;
   }
-  routeCurrent.textContent = `${stop.time_str || ''} ${stop.place_name || stop.memo || ''}`.trim();
+  return minZ;
+}
+
+function loadRouteTile(url) {
+  if (routeTileCache.has(url)) return routeTileCache.get(url);
+  const p = new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok ? img : null);
+    };
+    img.onload = () => done(img.naturalWidth > 0);
+    img.onerror = () => done(false);
+    setTimeout(() => done(false), 8000);
+    img.src = url;
+  }).then((img) => {
+    if (!img) routeTileCache.delete(url);
+    return img;
+  });
+  routeTileCache.set(url, p);
+  return p;
+}
+
+// 같은 자리·겹치는 핀은 작은 원형으로 흩어 번호가 가려지지 않게 한다.
+function spreadRoutePoints(raw, W, H, dpr) {
+  const gap = 24 * dpr;
+  const out = raw.map((p) => ({ ...p }));
+  const used = new Array(out.length).fill(false);
+  for (let i = 0; i < out.length; i++) {
+    if (used[i]) continue;
+    const group = [i];
+    used[i] = true;
+    for (let j = i + 1; j < out.length; j++) {
+      if (used[j]) continue;
+      if (Math.hypot(out[i].x - out[j].x, out[i].y - out[j].y) < gap) {
+        group.push(j);
+        used[j] = true;
+      }
+    }
+    if (group.length > 1) {
+      const gx0 = group.reduce((sum, k) => sum + out[k].x, 0) / group.length;
+      const gy0 = group.reduce((sum, k) => sum + out[k].y, 0) / group.length;
+      const radius = (group.length === 2 ? 13 : 16) * dpr;
+      const gx = Math.min(W - 16 * dpr - radius, Math.max(16 * dpr + radius, gx0));
+      const gy = Math.min(H - 16 * dpr - radius, Math.max(16 * dpr + radius, gy0));
+      group.forEach((k, idx) => {
+        const ang = -Math.PI / 2 + (2 * Math.PI * idx) / group.length;
+        out[k] = { ...out[k], x: gx + Math.cos(ang) * radius, y: gy + Math.sin(ang) * radius };
+      });
+    }
+  }
+  out.forEach((p) => {
+    p.x = Math.min(W - 15 * dpr, Math.max(15 * dpr, p.x));
+    p.y = Math.min(H - 15 * dpr, Math.max(15 * dpr, p.y));
+  });
+  return out;
+}
+
+function paintRouteMap() {
+  const st = routeMapState;
+  if (!st || !st.ok) return;
+  const { W, H, dpr, tiles, points } = st;
+  const ctx = routeCanvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#FAF9F5';
+  ctx.fillRect(0, 0, W, H);
+
+  tiles.forEach((t) => {
+    if (t.img) ctx.drawImage(t.img, t.dx, t.dy, ROUTE_TILE_SIZE, ROUTE_TILE_SIZE);
+  });
+
+  // 모노 페이퍼 그리드의 밝은 회색 지도로: 색을 빼고 흰 부분은 속지색에 맞춘다.
+  try {
+    const img = ctx.getImageData(0, 0, W, H);
+    const d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+      const v = Math.max(150, Math.min(252, 252 - (255 - lum) * 0.55));
+      d[i] = Math.max(0, v - 2);
+      d[i + 1] = Math.max(0, v - 3);
+      d[i + 2] = Math.max(0, v - 6);
+      d[i + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+  } catch (e) { /* 외부 이미지 CORS가 막혀 픽셀을 못 읽으면 색이 있는 지도 그대로 둔다 */ }
+
+  // 경로(2곳 이상): 흰 테두리 + 차콜 잉크 + 방향 화살표
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  if (points.length >= 2) {
+    ctx.beginPath();
+    ctx.moveTo(points[0].x, points[0].y);
+    for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
+    ctx.strokeStyle = '#FAF9F5';
+    ctx.lineWidth = 8.5 * dpr;
+    ctx.stroke();
+    ctx.strokeStyle = '#26282B';
+    ctx.lineWidth = 4 * dpr;
+    ctx.stroke();
+
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1], b = points[i];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 52 * dpr) continue;
+      ctx.save();
+      ctx.translate((a.x + b.x) / 2, (a.y + b.y) / 2);
+      ctx.rotate(Math.atan2(dy, dx));
+      ctx.beginPath();
+      ctx.moveTo(-4.8 * dpr, -4.4 * dpr);
+      ctx.lineTo(5.4 * dpr, 0);
+      ctx.lineTo(-4.8 * dpr, 4.4 * dpr);
+      ctx.closePath();
+      ctx.strokeStyle = '#FAF9F5';
+      ctx.lineWidth = 3.2 * dpr;
+      ctx.stroke();
+      ctx.fillStyle = '#26282B';
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // 번호 핀: 선택된 곳을 맨 위에 그린다.
+  const activeId = selectedStopId;
+  const order = points.map((p, i) => ({ p, i }))
+    .sort((a, b) => (a.p.id === activeId ? 1 : 0) - (b.p.id === activeId ? 1 : 0));
+  order.forEach(({ p, i }) => {
+    const active = p.id === activeId;
+    const r = (active ? 11 : 9.5) * dpr;
+    ctx.save();
+    ctx.shadowColor = 'rgba(30, 30, 30, 0.24)';
+    ctx.shadowBlur = 4 * dpr;
+    ctx.shadowOffsetY = 1.5 * dpr;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r + 2.4 * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = '#FAF9F5';
+    ctx.fill();
+    ctx.restore();
+
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    if (active) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fill();
+      ctx.strokeStyle = '#26282B';
+      ctx.lineWidth = 2.4 * dpr;
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#26282B';
+      ctx.fill();
+    }
+    const label = String(i + 1);
+    ctx.font = `700 ${(label.length > 1 ? 10 : 11) * dpr}px "IBM Plex Mono", "Noto Sans KR", monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = active ? '#26282B' : '#FFFFFF';
+    ctx.fillText(label, p.x, p.y + 0.5 * dpr);
+  });
+}
+
+function showRouteSvgFallback(stops) {
+  routeMapState = null;
+  routeCanvasWrap.style.display = 'none';
+  routeSvgWrap.style.display = 'block';
+  renderRouteSvg(stops);
+}
+
+async function renderRouteMap(stops) {
+  const seq = ++routeMapSeq;
+  if (!stops || !stops.length) return;
+  routeMapWrap.style.display = 'block';
+  routeCanvasWrap.style.display = 'block';
+  routeSvgWrap.style.display = 'none';
+
+  // 오늘 탭이 화면에 없으면 폭을 잴 수 없어 그리지 않는다. 탭이 보일 때 다시 부른다.
+  if (!routeCanvasWrap.clientWidth || routeCanvasWrap.clientWidth < 40) {
+    routeMapState = null;
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    showRouteSvgFallback(stops);
+    return;
+  }
+
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const W = Math.round(routeCanvasWrap.clientWidth * dpr);
+  const H = Math.round(ROUTE_MAP_HEIGHT * dpr);
+  routeCanvas.width = W;
+  routeCanvas.height = H;
+  routeCanvas.style.height = `${ROUTE_MAP_HEIGHT}px`;
+
+  const norm = stops.map((s) => mercatorNorm(s.lat, s.lng));
+  const pad = 36 * dpr;
+  const zoom = fitRouteZoom(norm, W, H, pad, dpr);
+  const world = ROUTE_TILE_SIZE * Math.pow(2, zoom);
+  const n = Math.pow(2, zoom);
+  const xs = norm.map((p) => p.x), ys = norm.map((p) => p.y);
+  const cx = ((Math.min(...xs) + Math.max(...xs)) / 2) * world;
+  const cy = ((Math.min(...ys) + Math.max(...ys)) / 2) * world;
+  const raw = norm.map((p, i) => ({
+    id: stops[i].id,
+    x: p.x * world - cx + W / 2,
+    y: p.y * world - cy + H / 2,
+  }));
+  const points = spreadRoutePoints(raw, W, H, dpr);
+
+  const left = Math.floor((cx - W / 2) / ROUTE_TILE_SIZE);
+  const right = Math.floor((cx + W / 2 - 0.001) / ROUTE_TILE_SIZE);
+  const top = Math.floor((cy - H / 2) / ROUTE_TILE_SIZE);
+  const bottom = Math.floor((cy + H / 2 - 0.001) / ROUTE_TILE_SIZE);
+  const defs = [];
+  for (let ty = top; ty <= bottom; ty++) {
+    for (let tx = left; tx <= right; tx++) {
+      if (ty < 0 || ty >= n) continue;
+      const wx = ((tx % n) + n) % n;
+      defs.push({
+        wx, ty,
+        dx: Math.round(tx * ROUTE_TILE_SIZE - cx + W / 2),
+        dy: Math.round(ty * ROUTE_TILE_SIZE - cy + H / 2),
+      });
+    }
+  }
+  if (!defs.length || defs.length > 40) {
+    showRouteSvgFallback(stops);
+    return;
+  }
+
+  const imgs = await Promise.all(defs.map((d) => loadRouteTile(ROUTE_TILE_URL(zoom, d.wx, d.ty))));
+  if (seq !== routeMapSeq) return;  // 그사이 다른 날짜로 넘어갔으면 버린다
+  const tiles = defs.map((d, i) => ({ ...d, img: imgs[i] }));
+  if (!tiles.some((t) => t.img)) {
+    showRouteSvgFallback(stops);
+    return;
+  }
+  if (document.fonts && document.fonts.ready) {
+    try { await document.fonts.ready; } catch (e) { /* 글꼴이 늦어도 그냥 그린다 */ }
+    if (seq !== routeMapSeq) return;
+  }
+
+  routeMapState = {
+    ok: true, W, H, dpr, zoom, tiles, points,
+    hits: points.map((p) => ({ id: p.id, x: p.x, y: p.y })),
+  };
+  paintRouteMap();
+}
+
+function routePinAtEvent(ev) {
+  const st = routeMapState;
+  if (!st || !st.ok) return null;
+  const rect = routeCanvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const x = (ev.clientX - rect.left) * (st.W / rect.width);
+  const y = (ev.clientY - rect.top) * (st.H / rect.height);
+  let hit = null, best = Infinity;
+  st.hits.forEach((h) => {
+    const d = Math.hypot(h.x - x, h.y - y);
+    if (d < best) { best = d; hit = h; }
+  });
+  return best <= 22 * st.dpr ? hit : null;
+}
+
+function onRouteCanvasClick(ev) {
+  const hit = routePinAtEvent(ev);
+  if (hit) selectStop(hit.id);
+}
+
+function onRouteCanvasMove(ev) {
+  routeCanvas.style.cursor = routePinAtEvent(ev) ? 'pointer' : 'default';
+}
+
+function refreshRouteMap() {
+  if (activeTab !== 'today') return;
+  const stops = geoStops();
+  if (!stops.length) return;
+  renderRouteMap(stops);
 }
 
 /* ── 오늘 탭: 손글씨 일기장 ───────────────────────────────── */
@@ -2252,6 +2562,17 @@ function init() {
   });
   document.querySelectorAll('.itab').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.itab));
+  });
+
+  // 동선 지도: 번호 핀 클릭 + 화면 폭이 바뀌면 다시 그리기
+  routeCanvas.addEventListener('click', onRouteCanvasClick);
+  routeCanvas.addEventListener('pointermove', onRouteCanvasMove);
+  window.addEventListener('resize', () => {
+    clearTimeout(routeMapRedrawTimer);
+    routeMapRedrawTimer = setTimeout(refreshRouteMap, 160);
+  });
+  window.addEventListener('online', () => {
+    if (!routeMapState || !routeMapState.ok) refreshRouteMap();
   });
 
   // 날짜 이동

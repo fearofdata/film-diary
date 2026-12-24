@@ -112,14 +112,16 @@
         </div>
         <div class="route-bar" id="routeBar"></div>
         <div class="route-map-wrap" id="routeMapWrap">
-          <div class="route-svg-wrap" id="routeSvgWrap">
+          <div class="route-canvas-wrap" id="routeCanvasWrap">
+            <canvas id="routeCanvas" role="img" aria-label="이동 경로 지도"></canvas>
+            <span class="route-attrib" id="routeAttrib">© OpenStreetMap contributors</span>
+          </div>
+          <div class="route-svg-wrap" id="routeSvgWrap" style="display:none">
             <svg id="routeSvg" viewBox="0 0 320 78" preserveAspectRatio="xMidYMid meet" role="img" aria-label="이동 경로"></svg>
           </div>
         </div>
         <div class="route-links">
           <span class="route-current" id="routeCurrent"></span>
-          <a id="naverLink" href="#" target="_blank" rel="noopener">네이버 지도로 열기</a>
-          <a id="googleLink" href="#" target="_blank" rel="noopener">구글 지도로 열기</a>
         </div>
       </section>
 

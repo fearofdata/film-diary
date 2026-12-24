@@ -7,7 +7,7 @@
   - 다른 사이트(날씨 API, 글꼴 CDN 등)와 POST 요청: 건드리지 않음
 */
 
-const CACHE_NAME = 'film-diary-shell-v4';
+const CACHE_NAME = 'film-diary-shell-v5';
 const SCOPE = new URL(self.registration.scope);
 const INDEX_URL = new URL('./index.html', SCOPE).href;
 
