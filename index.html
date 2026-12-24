@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>오늘의 필름 일기</title>
 <meta name="description" content="사진만 툭 올리면 손글씨 일기 한 편이 되는 6공 바인더 다꾸 다이어리">
-<meta name="theme-color" content="#FFD6E0">
+<meta name="theme-color" content="#FAF9F5">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -15,7 +15,7 @@
 <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Gaegu:wght@400;700&family=Jua&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&family=IBM+Plex+Mono:wght@400;500;600;700&family=Nanum+Pen+Script&family=Noto+Sans+KR:wght@400;500;700;800;900&display=swap">
 <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
@@ -47,10 +47,10 @@
     <main class="wrap tab-panel" id="tab-today" data-tab="today">
       <header class="topbar">
         <div class="brand">
-          <div class="brand-title"><span class="brand-star" aria-hidden="true">★</span>오늘의 필름 일기</div>
+          <div class="brand-title"><span class="brand-mark" aria-hidden="true"></span>오늘의 필름 일기</div>
           <div class="brand-sub">사진만 툭 올리면 일기로 엮여요</div>
         </div>
-        <span class="mini-sticker" aria-hidden="true">오늘의 기록★</span>
+        <span class="mini-sticker" aria-hidden="true">오늘의 기록</span>
       </header>
 
       <div class="date-hero">
@@ -59,7 +59,7 @@
       </div>
 
       <div class="a2hs-banner" id="a2hsBanner" hidden>
-        <span class="a2hs-banner-text">📲 홈 화면에 추가하면 앱처럼 열려요</span>
+        <span class="a2hs-banner-text">홈 화면에 추가하면 앱처럼 열려요</span>
         <button class="a2hs-banner-open" id="a2hsOpenBtn" type="button">방법 보기</button>
         <button class="a2hs-banner-x" id="a2hsCloseBtn" type="button" aria-label="홈 화면 추가 안내 닫기">×</button>
       </div>
@@ -76,7 +76,10 @@
       <section class="contact-sheet" aria-label="오늘의 필름 컷">
         <div class="sheet-head">
           <div class="sheet-label" id="sheetLabel">오늘의 필름</div>
-          <div class="sheet-count" id="sheetCount">0 / 10컷</div>
+          <div class="sheet-head-right">
+            <span class="sheet-stamp" id="sheetStamp" hidden><span class="big">기록 완료</span><span class="dt" id="sheetStampDate"></span></span>
+            <span class="sheet-count" id="sheetCount">0 / 10컷</span>
+          </div>
         </div>
         <div class="frames-grid" id="framesGrid"></div>
 
@@ -104,13 +107,13 @@
 
       <section class="route-card" id="routeCard" style="display:none" aria-label="오늘의 동선">
         <div class="route-head">
-          <div class="route-title" id="routeTitle">📍 오늘의 동선</div>
+          <div class="route-title" id="routeTitle">오늘의 동선</div>
           <div class="route-count" id="routeCount"></div>
         </div>
         <div class="route-bar" id="routeBar"></div>
         <div class="route-map-wrap" id="routeMapWrap">
           <div class="route-svg-wrap" id="routeSvgWrap">
-            <svg id="routeSvg" viewBox="0 0 320 78" preserveAspectRatio="xMidYMid meet" role="img" aria-label="노란색 이동 경로"></svg>
+            <svg id="routeSvg" viewBox="0 0 320 78" preserveAspectRatio="xMidYMid meet" role="img" aria-label="이동 경로"></svg>
           </div>
         </div>
         <div class="route-links">
@@ -133,7 +136,7 @@
       </header>
 
       <div class="search-wrap">
-        <span class="search-ico" aria-hidden="true">🔍</span>
+        <span class="search-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg></span>
         <input type="search" id="searchInput" class="search-input" placeholder="제목·본문·메모·장소 검색" autocomplete="off" enterkeyhint="search" aria-label="기록 검색">
       </div>
 
@@ -164,7 +167,7 @@
       <section class="settings-card">
         <h2 class="card-title">홈 화면</h2>
         <p class="card-desc" id="a2hsStatusText">홈 화면에 추가하면 주소창 없이 앱처럼 열려요.</p>
-        <button class="btn btn-block" id="a2hsOpenBtn2" type="button">📲 홈 화면에 추가하는 방법 보기</button>
+        <button class="btn btn-block" id="a2hsOpenBtn2" type="button">홈 화면에 추가하는 방법 보기</button>
       </section>
 
       <section class="settings-card">
@@ -182,7 +185,7 @@
         <h2 class="card-title">계정 <span class="badge-soon">준비 중</span></h2>
         <p class="card-desc">로그인하면 다른 기기에서도 같은 일기를 볼 수 있어요.</p>
         <div class="login-stack">
-          <button class="login-btn kakao" data-login="kakao" type="button"><span class="login-ico">💬</span>카카오로 계속하기</button>
+          <button class="login-btn kakao" data-login="kakao" type="button"><span class="login-ico">K</span>카카오로 계속하기</button>
           <button class="login-btn google" data-login="google" type="button"><span class="login-ico g">G</span>Google로 계속하기</button>
         </div>
         <p class="card-hint">지금은 로그인 기능이 열려 있지 않아요. 기록은 이 기기에만 저장돼요.</p>
@@ -192,7 +195,7 @@
         <h2 class="card-title">기록</h2>
         <p class="card-desc" id="storageSummary"></p>
         <div class="btn-col">
-          <button class="btn btn-block" id="seedSampleBtn" type="button">🎞️ 샘플 하루 불러오기</button>
+          <button class="btn btn-block" id="seedSampleBtn" type="button">샘플 하루 불러오기</button>
           <button class="btn btn-block btn-danger" id="resetAllBtn" type="button">모든 기록 지우기</button>
         </div>
         <p class="card-hint">샘플은 기록이 비어 있는 날에 넣어요. 지금 기록은 덮어쓰지 않아요.</p>

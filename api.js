@@ -379,7 +379,7 @@ export async function loadWeather(date, coords, coordKey) {
     const tmaxR = tmax !== null && tmax !== undefined ? Math.round(tmax) : null;
     const place = coords.label || '촬영 위치';
     const tempBit = tminR !== null && tmaxR !== null ? `최저 ${tminR}° / 최고 ${tmaxR}°` : '';
-    const summary_line = [info.emoji + ' ' + info.label, tempBit, place].filter(Boolean).join(' · ');
+    const summary_line = [info.label, tempBit, place].filter(Boolean).join(' · ');
 
     const data = {
       emoji: info.emoji,
