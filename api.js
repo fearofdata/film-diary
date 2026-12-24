@@ -10,7 +10,7 @@
     moments  : [{ id, date, time_str, memo, place_name, lat, lng, photo, source, created_at }]
     entries  : { 'YYYY-MM-DD': { title, mood, body, source, updated_at } }
     weather  : { 'YYYY-MM-DD': { emoji, label, tmin, tmax, place, summary_line, coord_key, fetched_at } }
-    settings : { tone: '담백' | '유쾌' | '감성', a2hsDismissed: boolean }
+    settings : { tone: '감성' | '담백' | '유쾌', toneChosen: boolean, a2hsDismissed: boolean }
 */
 
 const STORE_KEY = 'film-diary.v1';
@@ -76,7 +76,7 @@ function emptyState() {
     moments: [],
     entries: {},
     weather: {},
-    settings: { tone: '담백', a2hsDismissed: false },
+    settings: { tone: '감성', toneChosen: false, a2hsDismissed: false },
   };
 }
 
@@ -88,12 +88,18 @@ function loadState() {
     if (!raw) return emptyState();
     const parsed = JSON.parse(raw);
     const base = emptyState();
+    const settings = Object.assign(base.settings, parsed.settings || {});
+    // 예전 기본 말투('담백')가 그대로 저장돼 있던 기기는 새 기본값 '감성'으로 넘긴다.
+    // 사용자가 직접 고른 말투(toneChosen: true)는 그대로 둔다.
+    if (!parsed.settings || parsed.settings.toneChosen !== true) {
+      if (!parsed.settings || !parsed.settings.tone || parsed.settings.tone === '담백') settings.tone = '감성';
+    }
     return {
       version: 1,
       moments: Array.isArray(parsed.moments) ? parsed.moments : [],
       entries: parsed.entries && typeof parsed.entries === 'object' ? parsed.entries : {},
       weather: parsed.weather && typeof parsed.weather === 'object' ? parsed.weather : {},
-      settings: Object.assign(base.settings, parsed.settings || {}),
+      settings,
     };
   } catch (e) {
     return emptyState();

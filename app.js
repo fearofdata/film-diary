@@ -2185,7 +2185,7 @@ function init() {
   document.querySelectorAll('.tone-chip').forEach((chip) => {
     chip.addEventListener('click', () => {
       try {
-        store.updateSettings({ tone: chip.dataset.tone });
+        store.updateSettings({ tone: chip.dataset.tone, toneChosen: true });
       } catch (e) {
         showToast('설정을 저장하지 못했어요');
         return;
