@@ -1,15 +1,15 @@
 {
   "name": "오늘의 필름 일기",
   "short_name": "필름 일기",
-  "description": "사진만 툭 올리면 손글씨 일기 한 편이 되는 35mm 필름 다이어리",
+  "description": "사진만 툭 올리면 손글씨 일기 한 편이 되는 6공 바인더 다꾸 다이어리",
   "lang": "ko",
   "dir": "ltr",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#14161B",
-  "theme_color": "#14161B",
+  "background_color": "#FFF0F3",
+  "theme_color": "#FFD6E0",
   "icons": [
     {
       "src": "./icons/icon-192.png",

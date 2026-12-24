@@ -549,6 +549,11 @@ function switchTab(name, { initial = false } = {}) {
     btn.classList.toggle('active', on);
     btn.setAttribute('aria-selected', on ? 'true' : 'false');
   });
+  document.querySelectorAll('.itab').forEach((btn) => {
+    const on = btn.dataset.itab === name;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
   if (name === 'calendar') renderCalendar();
   if (name === 'settings') renderSettings();
   try { history.replaceState(null, '', `#${name}`); } catch (e) { /* file:// 등 */ }
@@ -608,6 +613,7 @@ async function ensureWeather(date) {
   const data = await store.loadWeather(date, coords, key);
   if (seq === weatherSeq && date === currentDate) {
     weatherStatus = data ? 'ok' : 'fail';
+    renderDateHero();
     if (!editingEntry) renderJournal();
   }
   return data;
@@ -634,8 +640,8 @@ function weatherBlockHtml(weather) {
 
 function renderFrames() {
   const moments = store.getMoments(currentDate);
-  sheetLabel.textContent = `FILM LOG · ${currentDate}`;
-  sheetCount.textContent = `${moments.length} / ${store.MAX_CUTS_PER_DAY} CUTS`;
+  sheetLabel.textContent = `오늘의 필름 · ${currentDate}`;
+  sheetCount.textContent = `${moments.length} / ${store.MAX_CUTS_PER_DAY}컷`;
 
   const cards = moments.map((m, idx) => {
     const num = String(idx + 1).padStart(2, '0');
@@ -903,13 +909,13 @@ function renderRouteMiniMap(stops) {
   const pts = projectRoutePoints(stops, W, H, PAD);
   const pointStr = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
   let out = '';
-  out += `<polyline class="route-line-outline" points="${pointStr}" fill="none" stroke="#4A3603" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>`;
-  out += `<polyline class="route-line" points="${pointStr}" fill="none" stroke="#FACC15" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>`;
+  out += `<polyline class="route-line-outline" points="${pointStr}" fill="none" stroke="#4A2436" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>`;
+  out += `<polyline class="route-line" points="${pointStr}" fill="none" stroke="#FFD43B" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>`;
   for (let i = 1; i < pts.length; i++) {
     const a = pts[i - 1], b = pts[i];
     const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
     const ang = Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI;
-    out += `<polygon class="route-arrow" points="0,-4.5 8,0 0,4.5" fill="#1A140B" transform="translate(${mx.toFixed(1)},${my.toFixed(1)}) rotate(${ang.toFixed(1)})"/>`;
+    out += `<polygon class="route-arrow" points="0,-4.5 8,0 0,4.5" fill="#4A2436" transform="translate(${mx.toFixed(1)},${my.toFixed(1)}) rotate(${ang.toFixed(1)})"/>`;
   }
   stops.forEach((s, i) => {
     const p = pts[i];
@@ -1029,7 +1035,7 @@ function renderJournal() {
         ${entry.mood ? `<span class="journal-mood">${escapeHtml(entry.mood)}</span>` : ''}
       </div>
       ${weatherHtml}
-      <h2 class="journal-title">${escapeHtml(entry.title)}</h2>
+      <h2 class="journal-title"><span class="mark">${escapeHtml(entry.title)}</span></h2>
       ${inlinePhotos}
       <div class="journal-body">${escapeHtml(entry.body)}</div>
       ${entry.source === 'local-draft' ? '<div class="journal-note">지금은 사진의 시간·장소·날씨·메모만으로 초안을 만들었어요. 사진 속을 직접 읽는 AI 일기는 서버가 연결되면 켜져요.</div>' : ''}
@@ -1186,13 +1192,100 @@ function fitCanvasText(ctx, text, maxWidth) {
   return `${t}…`;
 }
 
+/* ── 공유 카드: 키치 핑크 6공 다꾸 필름 스트립 (1080×1920) ── */
+
+const HEART_PATH = 'M12 21s-7.5-4.6-9.3-9.3C1.4 8.2 3.6 4.6 7.2 4.6c2 0 3.6 1 4.8 2.6 1.2-1.6 2.8-2.6 4.8-2.6 3.6 0 5.8 3.6 4.5 7.1C19.5 16.4 12 21 12 21z';
+const STAR_PATH = 'M12 2.6l2.5 5.6 6.1.6-4.6 4.1 1.3 6-5.3-3.2-5.3 3.2 1.3-6L3.4 8.8l6.1-.6L12 2.6z';
+
+function drawSticker(ctx, d, cx, cy, size, fill, stroke, strokeW = 0, rot = 0) {
+  let path;
+  try { path = new Path2D(d); } catch (e) { return; }
+  const sc = size / 24;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(rot);
+  ctx.scale(sc, sc);
+  ctx.translate(-12, -12);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(path); }
+  if (stroke && strokeW) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = strokeW / sc;
+    ctx.lineJoin = 'round';
+    ctx.stroke(path);
+  }
+  ctx.restore();
+}
+
+function drawGingham(ctx, W, H, cell = 68) {
+  ctx.fillStyle = '#FFF0F3';
+  ctx.fillRect(0, 0, W, H);
+  const cols = Math.ceil(W / cell) + 1;
+  const rows = Math.ceil(H / cell) + 1;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const rowOdd = r % 2;
+      const colOdd = c % 2;
+      if (!rowOdd && !colOdd) continue;
+      ctx.fillStyle = (rowOdd && colOdd) ? 'rgba(255, 170, 196, 0.55)' : 'rgba(255, 170, 196, 0.32)';
+      ctx.fillRect(c * cell, r * cell, cell, cell);
+    }
+  }
+}
+
+function drawTape(ctx, cx, cy, w, h, rot, kind) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(rot);
+  ctx.beginPath();
+  ctx.rect(-w / 2, -h / 2, w, h);
+  ctx.clip();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+  ctx.fillRect(-w / 2, -h / 2, w, h);
+  if (kind === 'butter') {
+    ctx.fillStyle = 'rgba(255, 230, 109, 0.95)';
+    ctx.fillRect(-w / 2, -h / 2, w, h);
+    ctx.fillStyle = '#FF5C8A';
+    for (let x = -w / 2 + 6; x < w / 2; x += 12) {
+      for (let y = -h / 2 + 6; y < h / 2; y += 12) {
+        ctx.beginPath();
+        ctx.arc(x, y, 2.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  } else if (kind === 'mint') {
+    ctx.fillStyle = 'rgba(140, 233, 154, 0.92)';
+    ctx.fillRect(-w / 2, -h / 2, w, h);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 5;
+    for (let x = -w - h; x < w + h; x += 16) {
+      ctx.beginPath();
+      ctx.moveTo(x, -h / 2);
+      ctx.lineTo(x + h, h / 2);
+      ctx.stroke();
+    }
+  } else {
+    ctx.fillStyle = 'rgba(255, 92, 138, 0.5)';
+    for (let x = -w / 2; x < w / 2; x += 14) {
+      ctx.fillRect(x, -h / 2, 7, h);
+    }
+  }
+  ctx.restore();
+}
+
+function clipImageCover(ctx, img, x, y, w, h) {
+  if (!img || !img.naturalWidth) return;
+  const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+  const dw = img.naturalWidth * scale;
+  const dh = img.naturalHeight * scale;
+  ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+}
+
 async function renderShareCard({ date, entry, moments, weather }) {
   try {
     await Promise.all([
-      document.fonts.load('700 46px Hahmlet'),
-      document.fonts.load('400 40px "Nanum Pen Script"'),
-      document.fonts.load('600 24px "JetBrains Mono"'),
-      document.fonts.load('600 24px "Pretendard Variable"'),
+      document.fonts.load('400 50px Jua'),
+      document.fonts.load('400 32px Jua'),
+      document.fonts.load('700 40px Gaegu'),
     ]);
   } catch (e) { /* 글꼴이 없으면 기본 글꼴로 그린다 */ }
 
@@ -1202,149 +1295,264 @@ async function renderShareCard({ date, entry, moments, weather }) {
   canvas.height = H;
   const ctx = canvas.getContext('2d');
 
-  // 배경 (다크룸)
-  const bgGrad = ctx.createRadialGradient(W * 0.5, H * 0.16, 60, W * 0.5, H * 0.16, H * 0.9);
-  bgGrad.addColorStop(0, '#242938');
-  bgGrad.addColorStop(1, '#14161B');
-  ctx.fillStyle = bgGrad;
+  // 1) 베이비 핑크 깅엄 체크 배경 + 버터·민트 번짐
+  drawGingham(ctx, W, H, 68);
+  const blob1 = ctx.createRadialGradient(W * 0.92, 0, 20, W * 0.92, 0, 560);
+  blob1.addColorStop(0, 'rgba(255, 230, 109, 0.55)');
+  blob1.addColorStop(1, 'rgba(255, 230, 109, 0)');
+  ctx.fillStyle = blob1;
+  ctx.fillRect(0, 0, W, H);
+  const blob2 = ctx.createRadialGradient(W * 0.04, H, 20, W * 0.04, H, 560);
+  blob2.addColorStop(0, 'rgba(140, 233, 154, 0.34)');
+  blob2.addColorStop(1, 'rgba(140, 233, 154, 0)');
+  ctx.fillStyle = blob2;
   ctx.fillRect(0, 0, W, H);
 
-  // 필름 스트립
-  const stripX = 40, stripY = 70, stripW = W - 80;
   const photos = moments.slice(0, 10);
-  const perRow = Math.min(5, Math.max(2, photos.length || 2));
-  const rows = Math.ceil((photos.length || 1) / perRow);
-  const padX = 26, gap = 14;
-  const cellW = (stripW - padX * 2 - gap * (perRow - 1)) / perRow;
-  const cellH = cellW * 4 / 3;
-  const cellMetaH = 34;
-  const sprocket = 34;
-  const rowH = cellH + cellMetaH + gap;
-  const stripH = sprocket + 14 + rows * rowH - gap + 14 + sprocket;
 
-  roundedRectPath(ctx, stripX, stripY, stripW, stripH, 28);
-  ctx.fillStyle = '#1A1D24';
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(232,168,73,0.38)';
-  ctx.lineWidth = 3;
-  ctx.stroke();
+  // 2) 헤더 — 브랜드 · 날짜 · 서브
+  const marginX = 60;
+  drawSticker(ctx, STAR_PATH, marginX + 20, 76, 38, '#FFE66D', '#FF5C8A', 6, -0.12);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#FF5C8A';
+  ctx.font = '400 36px Jua, sans-serif';
+  ctx.fillText('오늘의 필름 일기', marginX + 48, 78);
 
-  // 퍼포레이션
-  ctx.fillStyle = '#0C0E12';
-  const holeW = 26, holeH = 16, holeGap = 42;
-  for (let x = stripX + 30; x + holeW <= stripX + stripW - 24; x += holeGap) {
-    roundedRectPath(ctx, x, stripY + 9, holeW, holeH, 4);
-    ctx.fill();
-    roundedRectPath(ctx, x, stripY + stripH - 9 - holeH, holeW, holeH, 4);
-    ctx.fill();
-  }
+  const [yy, mo, da] = date.split('-').map(Number);
+  const dt = new Date(yy, mo - 1, da);
+  const dowName = ['일', '월', '화', '수', '목', '금', '토'][dt.getDay()];
+  const headline = `${mo}월 ${da}일 ${dowName}요일`;
+  ctx.textBaseline = 'alphabetic';
+  ctx.lineJoin = 'round';
+  ctx.font = '400 64px Jua, sans-serif';
+  ctx.strokeStyle = '#FFFFFF';
+  ctx.lineWidth = 16;
+  ctx.strokeText(headline, marginX, 176);
+  ctx.fillStyle = '#FF5C8A';
+  ctx.fillText(headline, marginX, 176);
+
+  ctx.font = '700 34px Gaegu, cursive';
+  ctx.fillStyle = '#A1647A';
+  const subBits = [String(yy)];
+  if (weather && weather.place && weather.place !== '촬영 위치') subBits.push(weather.place);
+  subBits.push(photos.length ? `${photos.length}컷의 순간` : '사진 기록');
+  ctx.fillText(subBits.join('  ·  '), marginX, 226);
+
+  // 헤더 포인트 스티커
+  drawSticker(ctx, HEART_PATH, W - 86, 76, 46, '#FF5C8A', '#FFFFFF', 7, 0.22);
+  drawSticker(ctx, STAR_PATH, W - 70, 160, 34, '#8CE99A', '#FFFFFF', 6, 0.2);
+
+  // 3) 폴라로이드 콜라주
+  const n = photos.length;
+  const areaY = 262, areaH = 742;
+  const perRow = n <= 1 ? 1 : n === 2 ? 2 : n <= 6 ? 3 : 4;
+  const rows = Math.max(1, Math.ceil(n / perRow));
+  const gapX = 26, gapY = 26;
+  const sideMargin = 66;
+  const colW = (W - sideMargin * 2 - gapX * (perRow - 1)) / perRow;
+  const rowBudget = (areaH - gapY * (rows - 1)) / rows;
+  const capH = n <= 2 ? 58 : (perRow >= 4 ? 44 : 52);
+  const cardPad = perRow >= 4 ? 11 : 14;
+  let cardW = colW;
+  let imgH = rowBudget - capH - cardPad;
+  if (n === 1) { cardW = Math.min(560, colW); imgH = Math.min(imgH, cardW * 1.12); }
+  else { imgH = Math.min(imgH, cardW * 1.16); }
+  imgH = Math.max(80, imgH);
+  const cardH = imgH + capH + cardPad;
+  const totalH = rows * cardH + (rows - 1) * gapY;
+  const startY = areaY + Math.max(0, (areaH - totalH) / 2);
+  const totalW = perRow * cardW + (perRow - 1) * gapX;
+  const startX = (W - totalW) / 2;
 
   const loaded = await Promise.all(photos.map((p) => loadImageEl(p.photo).catch(() => null)));
+  const angles = [-0.052, 0.046, -0.024, 0.05];
   photos.forEach((m, i) => {
-    const r = Math.floor(i / perRow), c = i % perRow;
-    const x = stripX + padX + c * (cellW + gap);
-    const y = stripY + sprocket + 14 + r * rowH;
+    const r = Math.floor(i / perRow);
+    const c = i % perRow;
+    const cx = startX + c * (cardW + gapX) + cardW / 2;
+    const cy = startY + r * (cardH + gapY) + cardH / 2;
     const img = loaded[i];
+
     ctx.save();
-    roundedRectPath(ctx, x, y, cellW, cellH, 10);
-    ctx.clip();
-    ctx.fillStyle = '#0B0C10';
-    ctx.fillRect(x, y, cellW, cellH);
-    if (img && img.naturalWidth) {
-      const scale = Math.max(cellW / img.naturalWidth, cellH / img.naturalHeight);
-      const dw = img.naturalWidth * scale, dh = img.naturalHeight * scale;
-      ctx.drawImage(img, x + (cellW - dw) / 2, y + (cellH - dh) / 2, dw, dh);
-    }
+    ctx.translate(cx, cy);
+    ctx.rotate(angles[i % angles.length]);
+
+    // 흰 폴라로이드 카드
+    ctx.save();
+    ctx.shadowColor = 'rgba(214, 104, 140, 0.38)';
+    ctx.shadowBlur = 24;
+    ctx.shadowOffsetY = 12;
+    roundedRectPath(ctx, -cardW / 2, -cardH / 2, cardW, cardH, 10);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
     ctx.restore();
-    ctx.textBaseline = 'top';
-    ctx.fillStyle = '#E8A849';
-    ctx.font = '700 20px "JetBrains Mono", monospace';
-    ctx.fillText(String(i + 1).padStart(2, '0'), x + 2, y + cellH + 7);
-    ctx.fillStyle = '#9BA1AE';
-    ctx.font = '600 18px "Pretendard Variable", sans-serif';
-    const cap = `${m.time_str}${m.memo ? ' · ' + m.memo : ''}`;
-    ctx.fillText(fitCanvasText(ctx, cap, cellW - 44), x + 36, y + cellH + 9);
+
+    // 사진
+    const ix = -cardW / 2 + cardPad;
+    const iy = -cardH / 2 + cardPad;
+    const iw = cardW - cardPad * 2;
+    ctx.save();
+    roundedRectPath(ctx, ix, iy, iw, imgH, 5);
+    ctx.clip();
+    ctx.fillStyle = '#FFE3EB';
+    ctx.fillRect(ix, iy, iw, imgH);
+    clipImageCover(ctx, img, ix, iy, iw, imgH);
+    ctx.restore();
+
+    // 캡션 (시간 · 메모)
+    const capY = iy + imgH + capH / 2 + 1;
+    const capSize = perRow >= 4 ? 22 : (n <= 2 ? 34 : 28);
+    const timeTxt = m.time_str || '';
+    const memoTxt = m.memo || m.place_name || '';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.font = `700 ${capSize}px Gaegu, cursive`;
+    const gapC = 10;
+    const availW = cardW - cardPad * 2 - 10;
+    const timeW = ctx.measureText(timeTxt).width;
+    const memoFit = memoTxt ? fitCanvasText(ctx, memoTxt, Math.max(30, availW - timeW - gapC)) : '';
+    const memoW = memoFit ? ctx.measureText(memoFit).width : 0;
+    const totW = timeW + (memoFit ? gapC + memoW : 0);
+    const sx = Math.max(-cardW / 2 + cardPad + 4, -totW / 2);
+    ctx.fillStyle = '#FF5C8A';
+    ctx.fillText(timeTxt, sx, capY);
+    if (memoFit) {
+      ctx.fillStyle = '#5B3145';
+      ctx.fillText(memoFit, sx + timeW + gapC, capY);
+    }
+
+    // 마스킹테이프
+    const tapeW = Math.min(100, cardW * 0.38);
+    const tapeKind = i % 3 === 1 ? 'butter' : i % 3 === 2 ? 'mint' : 'stripe';
+    drawTape(ctx, 0, -cardH / 2 + 1, tapeW, 26, i % 2 ? 0.1 : -0.09, tapeKind);
+
+    ctx.restore();
   });
 
-  // 종이 카드
-  const paperX = 56, paperY = stripY + stripH + 44, paperW = W - 112, paperH = H - paperY - 64;
+  if (!n) {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = '700 40px Gaegu, cursive';
+    ctx.fillStyle = '#A1647A';
+    ctx.fillText('오늘 남긴 사진은 없어요', W / 2, areaY + areaH / 2);
+    ctx.textAlign = 'left';
+  }
+
+  // 4) 일기 메모지 카드
+  const cardX = 54;
+  const cardY = 1026;
+  const cardW2 = W - 108;
+  const cardH2 = H - cardY - 54;
+
   ctx.save();
-  ctx.shadowColor = 'rgba(0,0,0,0.5)';
-  ctx.shadowBlur = 40;
-  ctx.shadowOffsetY = 16;
-  roundedRectPath(ctx, paperX, paperY, paperW, paperH, 34);
-  ctx.fillStyle = '#FAF6EC';
+  ctx.shadowColor = 'rgba(190, 100, 135, 0.26)';
+  ctx.shadowBlur = 30;
+  ctx.shadowOffsetY = 12;
+  roundedRectPath(ctx, cardX, cardY, cardW2, cardH2, 34);
+  ctx.fillStyle = '#FFFDF9';
   ctx.fill();
   ctx.restore();
 
   ctx.save();
-  roundedRectPath(ctx, paperX, paperY, paperW, paperH, 34);
-  ctx.clip();
-  ctx.strokeStyle = 'rgba(110, 96, 74, 0.14)';
-  ctx.lineWidth = 2;
-  for (let y = paperY + 250; y < paperY + paperH - 70; y += 54) {
-    ctx.beginPath();
-    ctx.moveTo(paperX, y);
-    ctx.lineTo(paperX + paperW, y);
-    ctx.stroke();
-  }
+  roundedRectPath(ctx, cardX, cardY, cardW2, cardH2, 34);
+  ctx.setLineDash([16, 12]);
+  ctx.strokeStyle = '#FFB3C7';
+  ctx.lineWidth = 5;
+  ctx.stroke();
   ctx.restore();
 
-  const left = paperX + 48, maxTextW = paperW - 96;
-  let cy = paperY + 54;
-  ctx.textBaseline = 'top';
-  ctx.fillStyle = '#6C655B';
-  ctx.font = '600 24px "JetBrains Mono", monospace';
-  ctx.fillText(store.formatKoreanDate(date), left, cy);
-  cy += 52;
+  drawTape(ctx, W / 2, cardY + 2, 150, 30, -0.035, 'mint');
 
-  if (weather && weather.summary_line) {
-    ctx.font = '600 25px "Pretendard Variable", sans-serif';
-    const label = fitCanvasText(ctx, weather.summary_line, maxTextW - 36);
-    const tw = ctx.measureText(label).width + 32;
-    roundedRectPath(ctx, left, cy, tw, 46, 23);
-    ctx.fillStyle = 'rgba(110, 96, 74, 0.12)';
+  const left = cardX + 56;
+  const maxTextW = cardW2 - 112;
+  let cy = cardY + 62;
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'left';
+
+  // 날짜 + 기분 배지
+  ctx.fillStyle = '#FF5C8A';
+  ctx.font = '400 30px Jua, sans-serif';
+  ctx.fillText(store.formatKoreanDate(date), left, cy);
+
+  if (entry && entry.mood) {
+    ctx.font = '700 30px Gaegu, cursive';
+    const moodTxt = fitCanvasText(ctx, entry.mood, 260);
+    const mw = ctx.measureText(moodTxt).width + 36;
+    const mh = 46;
+    roundedRectPath(ctx, cardX + cardW2 - 56 - mw, cy - 5, mw, mh, 23);
+    ctx.fillStyle = '#FFE66D';
     ctx.fill();
-    ctx.fillStyle = '#4F463A';
-    ctx.fillText(label, left + 16, cy + 8);
-    cy += 66;
+    ctx.fillStyle = '#7A3B1E';
+    ctx.fillText(moodTxt, cardX + cardW2 - 56 - mw + 18, cy + 3);
+  }
+  cy += 58;
+
+  // 날씨 칩
+  if (weather && weather.summary_line) {
+    ctx.font = '400 26px Jua, sans-serif';
+    const label = fitCanvasText(ctx, weather.summary_line, maxTextW - 48);
+    const tw = Math.min(maxTextW, ctx.measureText(label).width + 44);
+    roundedRectPath(ctx, left, cy, tw, 50, 25);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+    ctx.strokeStyle = '#FF5C8A';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.fillStyle = '#FF5C8A';
+    ctx.fillText(label, left + 22, cy + 12);
+    cy += 68;
   }
 
   if (entry) {
-    ctx.fillStyle = '#1F1D19';
-    ctx.font = '700 46px Hahmlet, serif';
+    // 제목 (버터 형광펜 밑줄)
+    ctx.font = '400 50px Jua, sans-serif';
     const titleLines = wrapCanvasText(ctx, entry.title, maxTextW).slice(0, 2);
     for (const t of titleLines) {
+      const tw = Math.min(maxTextW, ctx.measureText(t).width);
+      ctx.fillStyle = 'rgba(255, 230, 109, 0.88)';
+      ctx.fillRect(left - 4, cy + 31, tw + 8, 25);
+      ctx.fillStyle = '#4A2436';
       ctx.fillText(t, left, cy);
-      cy += 60;
+      cy += 64;
     }
-    cy += 16;
-    ctx.fillStyle = '#26231D';
-    ctx.font = '400 40px "Nanum Pen Script", cursive';
-    const bodyLine = 50;
-    const remaining = (paperY + paperH - 96) - cy;
+    cy += 12;
+
+    // 본문 (Gaegu 손글씨)
+    ctx.fillStyle = '#7A4B60';
+    ctx.font = '700 40px Gaegu, cursive';
+    const bodyLine = 54;
+    const footerY = cardY + cardH2 - 76;
+    const remaining = footerY - 22 - cy;
     const maxLines = Math.max(1, Math.floor(remaining / bodyLine));
     const bodyLines = wrapCanvasText(ctx, entry.body, maxTextW);
     const shown = bodyLines.slice(0, maxLines);
     if (bodyLines.length > maxLines && shown.length) {
-      shown[shown.length - 1] = `${fitCanvasText(ctx, shown[shown.length - 1], maxTextW - 30)}`;
+      let last = shown[shown.length - 1];
+      while (last.length > 1 && ctx.measureText(`${last}…`).width > maxTextW) last = last.slice(0, -1);
+      shown[shown.length - 1] = `${last}…`;
     }
     for (const line of shown) {
       ctx.fillText(line, left, cy);
       cy += bodyLine;
     }
   } else if (photos.length) {
-    ctx.fillStyle = '#6C655B';
-    ctx.font = '600 30px "Pretendard Variable", sans-serif';
+    ctx.fillStyle = '#7A4B60';
+    ctx.font = '700 40px Gaegu, cursive';
     ctx.fillText(`사진 ${photos.length}컷을 남긴 날`, left, cy + 10);
   }
 
-  ctx.fillStyle = '#8A7F6E';
-  ctx.font = '600 22px "Pretendard Variable", sans-serif';
-  ctx.fillText('오늘의 필름 일기', left, paperY + paperH - 62);
+  // 푸터
+  ctx.fillStyle = '#FF5C8A';
+  ctx.font = '400 26px Jua, sans-serif';
+  ctx.fillText('오늘의 필름 일기', left, cardY + cardH2 - 74);
   ctx.textAlign = 'right';
-  ctx.fillText(`${photos.length} CUTS`, paperX + paperW - 48, paperY + paperH - 62);
+  ctx.fillText(`${photos.length}컷`, cardX + cardW2 - 92, cardY + cardH2 - 74);
   ctx.textAlign = 'left';
+
+  // 작은 하트 스티커 (카드 모서리)
+  drawSticker(ctx, HEART_PATH, cardX + cardW2 - 50, cardY + cardH2 - 42, 30, '#FFD6E0', '#FF5C8A', 4, 0.25);
+  drawSticker(ctx, HEART_PATH, cardX + 42, cardY + 42, 28, '#FF5C8A', '#FFFFFF', 5, -0.2);
 
   return canvas;
 }
@@ -1673,9 +1881,26 @@ saveMomentBtn.addEventListener('click', () => {
 
 /* ── 날짜 불러오기 ─────────────────────────────────────────── */
 
+function renderDateHero() {
+  const hero = $('dateHeadline');
+  if (!hero) return;
+  const [y, m, d] = currentDate.split('-').map(Number);
+  const dows = ['일', '월', '화', '수', '목', '금', '토'];
+  const dow = dows[new Date(y, m - 1, d).getDay()];
+  hero.innerHTML = `${m}월 ${d}일 <span class="dow">${dow}요일</span>`;
+  const moments = store.getMoments(currentDate);
+  const weather = store.getWeather(currentDate);
+  const bits = [String(y)];
+  if (weather && weather.place && weather.place !== '촬영 위치') bits.push(weather.place);
+  bits.push(moments.length ? `${moments.length}컷의 순간` : '첫 컷을 기다려요');
+  const sub = $('dateSub');
+  if (sub) sub.textContent = bits.join(' · ');
+}
+
 function renderToday() {
   datePicker.value = currentDate;
   renderDateStrip();
+  renderDateHero();
   renderFrames();
   renderRoute();
   renderJournal();
@@ -1927,9 +2152,12 @@ function openTermsSheet() {
 /* ── 초기화 · 이벤트 연결 ─────────────────────────────────── */
 
 function init() {
-  // 탭
+  // 탭 (하단 탭바 + 우측 세로 인덱스 탭)
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+  document.querySelectorAll('.itab').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.itab));
   });
 
   // 날짜 이동
