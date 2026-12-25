@@ -17,6 +17,20 @@ const STORE_KEY = 'film-diary.v1';
 
 export const MAX_CUTS_PER_DAY = 10;
 
+/*
+  선택적 AI 일기 Worker (work/film-diary-worker — Cloudflare Worker + Gemini Vision)
+  WORKER_URL을 배포된 Worker 주소(예: https://film-diary-worker.<서브도메인>.workers.dev)로
+  채우면 '일기 초안/다시 쓰기'가 사진을 읽는 AI 일기를 먼저 시도하고,
+  비어 있거나 호출이 실패하면 기존처럼 draft.js 로컬 초안으로 자동 폴백합니다.
+  Gemini API 키는 Worker 시크릿(env.GEMINI_API_KEY)에만 있고 여기에는 넣지 않습니다.
+*/
+export const WORKER_URL = '';
+
+export function isRemoteDiaryEnabled() {
+  const url = String(WORKER_URL || '').trim();
+  return !!url && !url.includes('REPLACE');
+}
+
 export const TONES = [
   { id: '담백', desc: '담담하게, 사실 그대로' },
   { id: '유쾌', desc: '가볍고 장난스럽게' },
@@ -241,6 +255,68 @@ export function deleteEntry(date) {
   return commit((s) => {
     delete s.entries[date];
   });
+}
+
+export function getEntryDates() {
+  return Object.keys(state.entries);
+}
+
+// v3(감성 일기체) 이전 템플릿이 남긴 localStorage 초안인지 (예: "사진 세 장을 남겼어요", "날씨는 …였어요")
+// 직접 수정한 일기(source: 'manual')는 건드리지 않는다.
+export function isLegacyLocalDraft(entry) {
+  if (!entry || entry.source !== 'local-draft') return false;
+  const body = String(entry.body || '');
+  return /장을 남겼어요/.test(body) || /(?:그날 )?날씨는 .{0,40}였어요/.test(body);
+}
+
+/* ── AI 일기 Worker 호출 (실패하면 null → 화면은 draft.js로 폴백) ── */
+
+// payload: { date, tone, weather, moments, avoid }
+// → { title, mood, body, source: 'ai-draft' } 또는 null
+export async function requestRemoteDiary({ date, tone, weather, moments, avoid }) {
+  if (!isRemoteDiaryEnabled()) return null;
+  const list = (Array.isArray(moments) ? moments : [])
+    .filter((m) => String((m && m.photo) || '').startsWith('data:image/'));
+  const photos = list.map((m) => String(m.photo));
+  if (!photos.length) return null;
+  const payload = {
+    date,
+    tone: tone || '감성',
+    weather: weather
+      ? { label: weather.label || '', tmin: weather.tmin, tmax: weather.tmax, place: weather.place || '' }
+      : null,
+    moments: list.map((m) => ({
+      time_str: m.time_str || '',
+      shot_at: m.shot_at || '',
+      place_name: m.place_name || '',
+      memo: m.memo || '',
+    })),
+    photos,
+    avoid: avoid ? String(avoid).slice(0, 2000) : '',
+  };
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 60000);
+  try {
+    const base = String(WORKER_URL).trim().replace(/\/+$/, '');
+    const res = await fetch(`${base}/api/generate-diary`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const title = String((data && data.title) || '').trim().slice(0, 80);
+    const mood = String((data && data.mood) || '').trim().slice(0, 20);
+    const body = String((data && data.body) || '').trim().slice(0, 4000);
+    if (!title || !body) return null;
+    return { title, mood, body, source: 'ai-draft' };
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /* ── 설정 ─────────────────────────────────────────────────────── */
@@ -489,11 +565,13 @@ export function getStats() {
                PATCH/DELETE /api/moments/:id
    - 일기:     GET/PUT/DELETE /api/entries/:date
    - 날씨:     GET  /api/weather?date=..&lat=..&lng=..
-   - 일기 초안: POST /api/diary/generate { date, tone }
+   - 일기 초안: POST /api/generate-diary { date, tone, weather, moments, photos[] }
                → Worker 에서 Gemini Vision 에 사진(압축본)+시간·장소·날씨·메모 전달,
                  { title, mood, body } JSON 으로 받아 entries 에 저장.
                → GEMINI_API_KEY 는 Worker 비밀값으로만 두고 브라우저에 넣지 않음.
                  (무료 티어는 데이터 학습 약관이 있어 외부 공개 전 Tier 1 유료 전환 검토)
+                 지금은 이 파일의 WORKER_URL(기본 비어 있음)을 채우면 켜지고,
+                 비어 있거나 실패하면 draft.js 로컬 초안으로 자동 폴백한다.
    - 사진 저장: R2 버킷(예: film-diary-photos), 공개 대신 서명 URL 사용
    - 지도:     카카오맵/네이버 지도 JS SDK 키는 Worker 프록시 또는 도메인 제한 키로
    - 회원탈퇴: DELETE /api/me → D1 레코드 + R2 이미지 영구 삭제

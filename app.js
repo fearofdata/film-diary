@@ -18,6 +18,7 @@ let confirmDeleteMomentId = null;
 let confirmDeleteEntry = false;
 let confirmRewrite = false;
 let editingEntry = false;
+let draftBusy = false;
 
 let pendingPhoto = null;     // { dataUrl, meta } — 한 장 올리기 미리보기
 let pendingDateMode = 'view';
@@ -1359,7 +1360,8 @@ function renderJournal() {
       <h2 class="journal-title"><span class="mark">${escapeHtml(entry.title)}</span></h2>
       ${inlinePhotos}
       <div class="journal-body">${escapeHtml(entry.body)}</div>
-      ${entry.source === 'local-draft' ? '<div class="journal-note">지금은 사진의 시간·장소·날씨·메모만으로 초안을 만들었어요. 사진 속을 직접 읽는 AI 일기는 서버가 연결되면 켜져요.</div>' : ''}
+      ${entry.source === 'local-draft' ? `<div class="journal-note">${store.isRemoteDiaryEnabled() ? '사진을 읽는 AI가 잠시 응답하지 않아 시간·장소·날씨·메모로 초안을 만들었어요.' : '지금은 사진의 시간·장소·날씨·메모만으로 초안을 만들었어요. 사진 속을 직접 읽는 AI 일기는 서버가 연결되면 켜져요.'}</div>` : ''}
+      ${entry.source === 'ai-draft' ? '<div class="journal-note">사진 속 장면과 메모를 읽어 AI가 쓴 일기예요. 마음에 안 드는 부분은 직접 수정하거나 다시 쓰기로 다듬어 보세요.</div>' : ''}
       <div class="journal-footer">
         <button class="paper-btn" id="editEntryBtn" type="button">✎ 직접 수정</button>
         ${rewriteButtons}
@@ -1423,7 +1425,7 @@ function renderJournal() {
       <div class="journal-footer">
         <button class="paper-btn primary" id="draftBtn" type="button">일기 초안 만들기</button>
       </div>
-      <div class="journal-note">지금은 사진의 시간·장소·날씨·메모만으로 초안을 써요. 사진 속을 직접 읽는 AI 일기는 서버가 연결되면 켜져요.</div>`;
+      <div class="journal-note">${store.isRemoteDiaryEnabled() ? '사진 속 장면을 AI가 함께 읽어 일기를 써요. 연결이 안 되면 시간·장소·날씨·메모로 초안을 만들어요.' : '지금은 사진의 시간·장소·날씨·메모만으로 초안을 써요. 사진 속을 직접 읽는 AI 일기는 서버가 연결되면 켜져요.'}</div>`;
     $('draftBtn').addEventListener('click', () => generateDraft());
     return;
   }
@@ -1443,21 +1445,44 @@ function renderJournal() {
   $('emptyUploadBtn').addEventListener('click', () => photoInput.click());
 }
 
-function generateDraft() {
+async function generateDraft() {
+  if (draftBusy) return;
   const moments = store.getMoments(currentDate);
   if (!moments.length) { showToast('사진을 먼저 올려 주세요'); return; }
   const settings = store.getSettings();
   const weather = store.getWeather(currentDate);
   const prev = store.getEntry(currentDate);
-  const draft = buildLocalDraft({
-    date: currentDate,
-    moments,
-    weather,
-    tone: settings.tone,
-    avoid: prev ? prev.body : '',
-  });
+  const dateForDraft = currentDate;
+  let draft = null;
+  if (store.isRemoteDiaryEnabled()) {
+    draftBusy = true;
+    showToast('사진을 읽어 일기를 쓰는 중…');
+    try {
+      draft = await store.requestRemoteDiary({
+        date: dateForDraft,
+        tone: settings.tone,
+        weather,
+        moments,
+        avoid: prev ? prev.body : '',
+      });
+    } finally {
+      draftBusy = false;
+    }
+    if (dateForDraft !== currentDate) return; // 기다리는 사이 다른 날짜로 옮겨감
+  }
+  // WORKER_URL이 없거나 실패하면 기존처럼 시간·장소·날씨·메모 로컬 초안으로 폴백
+  if (!draft) {
+    draft = buildLocalDraft({
+      date: dateForDraft,
+      moments,
+      weather,
+      tone: settings.tone,
+      avoid: prev ? prev.body : '',
+    });
+  }
+  const source = draft.source || 'local-draft';
   try {
-    store.saveEntry(currentDate, { ...draft, source: 'local-draft' });
+    store.saveEntry(dateForDraft, { ...draft, source });
   } catch (e) {
     showToast(storageErrorMessage(e));
     return;
@@ -1467,7 +1492,28 @@ function generateDraft() {
   editingEntry = false;
   renderJournal();
   renderDateStrip();
-  showToast(prev ? '일기를 다시 썼어요' : '일기 초안을 만들었어요');
+  const msg = source === 'ai-draft' ? (prev ? '사진을 읽어 일기를 다시 썼어요' : '사진을 읽어 일기를 썼어요') : (prev ? '일기를 다시 썼어요' : '일기 초안을 만들었어요');
+  showToast(msg);
+}
+
+// 기기에 남아 있는 v3 이전 localStorage 초안(옛 근무일지 문구)은 새 감성 초안으로 한 번 갈아 끼운다.
+function upgradeLegacyDrafts() {
+  try {
+    for (const date of store.getEntryDates()) {
+      const entry = store.getEntry(date);
+      if (!store.isLegacyLocalDraft(entry)) continue;
+      const moments = store.getMoments(date);
+      if (!moments.length) continue;
+      const draft = buildLocalDraft({
+        date,
+        moments,
+        weather: store.getWeather(date),
+        tone: store.getSettings().tone,
+        avoid: entry.body,
+      });
+      store.saveEntry(date, { ...draft, source: 'local-draft' });
+    }
+  } catch (e) { /* 저장 공간 부족 등은 조용히 넘어간다 */ }
 }
 
 /* ── 오늘 탭: 필름 스트립 이미지 저장 (Canvas) ────────────── */
@@ -2522,6 +2568,7 @@ function openPrivacySheet() {
         <li>날씨를 불러올 때: 사진의 위치 좌표(없으면 기본 지역 좌표)를 Open-Meteo에 보내요.</li>
         <li>장소 이름을 찾을 때: 사진의 위치 좌표를 BigDataCloud에 보내요.</li>
         <li>글꼴을 불러올 때: Google Fonts·jsDelivr에 접속해요. (기록 내용은 보내지 않아요)</li>
+        ${store.isRemoteDiaryEnabled() ? '<li>일기 초안을 AI로 만들 때: 사진(압축본)과 촬영 시각·장소·메모·날씨를 Cloudflare Worker를 거쳐 Google Gemini API로 보내요.</li>' : ''}
       </ul>
       <h4>지우고 싶을 때</h4>
       <p>설정 → 모든 기록 지우기를 누르면 이 기기에 저장된 사진·메모·일기가 모두 지워져요. 브라우저 데이터를 지워도 함께 사라져요.</p>
@@ -2543,8 +2590,8 @@ function openTermsSheet() {
       <ul>
         <li>아직 정식 출시 전 미리보기 버전이에요. 기능과 화면이 바뀔 수 있어요.</li>
         <li>기록은 내 기기의 브라우저에만 저장돼요. 브라우저 데이터를 지우거나 기기를 바꾸면 기록은 이어지지 않아요.</li>
-        <li>로그인, 기기 간 동기화, 사진 속을 직접 읽는 AI 일기는 서버가 연결되면 열려요.</li>
-        <li>지금 일기 초안은 올린 사진의 시간·장소·날씨·메모만으로 만들어요. 사진 속 내용을 지어내지 않아요.</li>
+        <li>로그인, 기기 간 동기화${store.isRemoteDiaryEnabled() ? '' : ', 사진 속을 직접 읽는 AI 일기'}는 서버가 연결되면 열려요.</li>
+        <li>${store.isRemoteDiaryEnabled() ? '일기 초안은 사진 속 장면과 메모, 시간·장소·날씨를 바탕으로 AI가 써요. 보이지 않는 사실은 지어내지 않도록 지시해요.' : '지금 일기 초안은 올린 사진의 시간·장소·날씨·메모만으로 만들어요. 사진 속 내용을 지어내지 않아요.'}</li>
         <li>다른 사람의 사진이나 글을 올릴 때는 권리를 확인해 주세요.</li>
       </ul>
     </div>
@@ -2689,6 +2736,9 @@ function init() {
       navigator.serviceWorker.register('./sw.js').catch(() => { /* 오프라인 캐시는 있으면 좋은 것 */ });
     });
   }
+
+  // 기기에 남은 옛(v3 이전) localStorage 초안은 새 초안으로 갈아 끼운다
+  upgradeLegacyDrafts();
 
   // 시작 화면
   const hash = (location.hash || '').replace('#', '');

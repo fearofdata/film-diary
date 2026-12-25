@@ -285,7 +285,16 @@ function buildAteCore(prefix) {
 /* ── 메모 분류(감정선 고르기) ─────────────────────────────── */
 
 const DRINK_RE = /(커피|라테|라떼|아메리카노|카푸치노|모카|주스|음료|녹차|홍차|밀크티|차 한 잔|한 잔|와인|맥주|소주|하이볼|위스키|사이다|콜라|스무디|에이드)/;
-const FOOD_RE = /(먹|쳐묵|처묵|냠냠|점심|저녁|아침|브런치|파스타|짜파게티|라면|국밥|밥|김밥|초밥|스시|치킨|피자|버거|샐러드|빵|케이크|디저트|과일|고기|삼겹|떡볶이|분식|국수|우동|간식|요거트|계란|토스트|한 끼)/;
+// '밥'은 낱말 끝(밥·김밥·덮밥)이나 띄어 쓴 밥일 때만 음식으로 본다. ('밥소이' 같은 이름을 음식으로 오해하지 않게)
+const FOOD_RE = /(먹|쳐묵|처묵|냠냠|점심|저녁|아침|브런치|파스타|짜파게티|라면|국밥|김밥|초밥|스시|치킨|피자|버거|샐러드|빵|케이크|디저트|과일|고기|삼겹|떡볶이|분식|국수|우동|간식|요거트|계란|토스트|한 끼|(?:^|\s)밥(?![가-힣])|[가-힣]밥(?![가-힣]))/;
+
+// 메모가 "점심 왔다. 우동과 동파육덮밥" 처럼 여러 문장이면 알찬 문장 하나를 고른다.
+function mainSentenceOf(text) {
+  const rawText = String(text || '').trim();
+  const pieces = rawText.split(/[.!?~…]+/).map((s) => s.trim()).filter(Boolean);
+  if (pieces.length <= 1) return rawText;
+  return pieces.reduce((best, cur) => (cur.length > best.length ? cur : best), pieces[0]);
+}
 
 function detectTag(text) {
   const t = String(text || '');
@@ -303,6 +312,7 @@ function detectTag(text) {
 function parseMemo(raw, text, bucket) {
   const tagRaw = detectTag(text);
   const neg = NEG_RE.test(String(raw || ''));
+  text = mainSentenceOf(text) || text;
   const tokens = text.split(/\s+/).filter(Boolean);
   const last = tokens[tokens.length - 1];
 
@@ -634,7 +644,8 @@ function buildMoment(p, idx, ctx, bias) {
   const bucket = p.bucket || NO_BUCKET;
   const raw = p.raw;
   const text = stripPlayfulTail(raw);
-  const place = placeOf(p.m) && !placeOverlapsMemo(placeOf(p.m), raw) ? placeOf(p.m) : '';
+  const pPlace = p.place !== undefined ? p.place : placeOf(p.m);
+  const place = pPlace && !placeOverlapsMemo(pPlace, raw) ? pPlace : '';
   const isFirst = idx === 0;
 
   if (!raw) {
@@ -737,12 +748,17 @@ function buildClosing(ctx, bias, parsedList) {
 function titleChunk(memo, max = 16) {
   let s = stripPlayfulTail(cleanMemo(memo));
   if (!s) return '';
+  // 문장이 여럿이면(. ! ? ~ …) 가장 알찬 문장 하나만 쓰고, 남은 문장부호는 걷어낸다.
+  s = mainSentenceOf(s).replace(/[.!?~…]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
   const head = s.split(/[,·]/)[0].trim();
   if (head) s = head;
+  s = s.replace(/[\s,·.!?~…]+$/g, '').trim();
+  if (!s) return '';
   if (s.length <= max) return s;
   const cut = s.slice(0, max);
   const sp = cut.lastIndexOf(' ');
-  return (sp >= max - 8 ? cut.slice(0, sp) : cut).replace(/[\s,·]+$/g, '');
+  return (sp >= max - 8 ? cut.slice(0, sp) : cut).replace(/[\s,·.!?~…]+$/g, '');
 }
 
 function buildTitle(moments, date) {
@@ -775,6 +791,38 @@ function buildMood(weather) {
 
 /* ── 공개 API ─────────────────────────────────────────────── */
 
+/* ── 본문 동네 표기: 같은 외출 묶음 정리 ─────────────────── */
+
+// 간격이 이 안이면 한 번의 외출(같은 동네 생활권)로 보고, 첫 컷 동네 하나로 부르고
+// 뒤 컷에서는 동네를 다시 말하지 않는다. (moment.place_name·좌표 원본은 건드리지 않는다)
+const PLACE_MERGE_MINUTES = 45;
+
+function assignBodyPlaces(list) {
+  let i = 0;
+  while (i < list.length) {
+    let j = i;
+    while (j + 1 < list.length) {
+      const a = list[j];
+      const b = list[j + 1];
+      if (a.min === null || b.min === null) break;
+      const gap = b.min - a.min;
+      if (gap < 0 || gap > PLACE_MERGE_MINUTES) break;
+      j++;
+    }
+    const group = list.slice(i, j + 1);
+    if (group.length > 1) {
+      const anchor = group.map((p) => p.place).find(Boolean) || '';
+      let spoken = false;
+      for (const p of group) {
+        if (!p.place) continue;
+        if (!spoken) { p.place = anchor; spoken = true; }
+        else p.place = '';
+      }
+    }
+    i = j + 1;
+  }
+}
+
 /*
   buildLocalDraft({ date, moments, weather, tone, avoid })
     avoid: 지금 보여 주고 있는 본문(다시 쓰기 때 같은 문장이 나오지 않도록)
@@ -793,7 +841,9 @@ export function buildLocalDraft({ date, moments, weather, tone, avoid }) {
     min: timeMinutesOf(mm),
     bucket: bucketOf(timeMinutesOf(mm)),
     raw: cleanMemo(mm.memo),
+    place: placeOf(mm),
   }));
+  assignBodyPlaces(parsedList);
 
   const firstBucket = parsedList.map((p) => p.bucket).find(Boolean) || null;
   const dayPartWord = firstBucket ? firstBucket.opening : '하루';
