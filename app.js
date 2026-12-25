@@ -13,6 +13,7 @@ const $ = (id) => document.getElementById(id);
 let currentDate = store.todayStr();
 let activeTab = 'today';
 let calMonth = currentDate.slice(0, 7);
+let mcalMonth = currentDate.slice(0, 7);   // 오늘 탭 상단 월간 달력이 보고 있는 달
 
 let confirmDeleteMomentId = null;
 let confirmDeleteEntry = false;
@@ -36,8 +37,10 @@ let deferredPrompt = null;
 
 /* ── DOM ──────────────────────────────────────────────────── */
 
-const datePicker = $('datePicker');
-const dateStrip = $('dateStrip');
+const mcalTitle = $('mcalTitle');
+const mcalGrid = $('mcalGrid');
+const mcalCard = $('mcalCard');
+const mcalMonthBtn = $('mcalMonthBtn');
 const framesGrid = $('framesGrid');
 const sheetLabel = $('sheetLabel');
 const sheetCount = $('sheetCount');
@@ -567,32 +570,83 @@ function switchTab(name, { initial = false } = {}) {
 
 /* ── 오늘 탭: 날짜 · 날씨 ─────────────────────────────────── */
 
-function renderDateStrip() {
+function renderMonthCal() {
+  if (!mcalGrid) return;
+  const [y, mo] = mcalMonth.split('-').map(Number);
+  if (mcalTitle) mcalTitle.textContent = `${y}년 ${mo}월`;
   const summary = store.getDatesSummary();
-  const map = new Map(summary.map((s) => [s.date, s]));
-  const todayIso = store.todayStr();
-  const list = [];
-  for (let i = 0; i < 7; i++) list.push(store.shiftDate(todayIso, -i));
-  if (!list.includes(currentDate)) list.unshift(currentDate);
+  const recorded = new Set();
+  for (const s of summary) if (s.count > 0 || s.hasEntry) recorded.add(s.date);
+  const today = store.todayStr();
+  const firstDow = new Date(y, mo - 1, 1).getDay();
+  const daysInMonth = new Date(y, mo, 0).getDate();
+  const dowFull = ['일요일', '월요일', '화요일', '수요일', '목요일', '금요일', '토요일'];
 
-  dateStrip.innerHTML = list.map((d) => {
-    const info = map.get(d);
-    const count = info ? info.count : 0;
-    const hasEntry = info ? info.hasEntry : false;
-    const label = d === todayIso ? '오늘' : store.shortDateLabel(d);
-    const dots = [];
-    for (let k = 0; k < Math.min(count, 3); k++) dots.push('<span class="dot"></span>');
-    if (hasEntry) dots.push('<span class="dot diary"></span>');
-    return `
-      <button class="day-pill ${d === currentDate ? 'active' : ''}" data-date="${d}" type="button" aria-label="${d} 보기" aria-pressed="${d === currentDate}">
-        <span>${label}</span>
-        <span class="dots">${dots.join('')}</span>
-      </button>`;
-  }).join('');
-
-  dateStrip.querySelectorAll('.day-pill').forEach((btn) => {
-    btn.addEventListener('click', () => loadDay(btn.dataset.date));
+  let html = '';
+  for (let i = 0; i < firstDow; i++) html += '<span class="mcal-cell blank" aria-hidden="true"></span>';
+  for (let d = 1; d <= daysInMonth; d++) {
+    const iso = `${y}-${pad2(mo)}-${pad2(d)}`;
+    const dow = dowFull[(firstDow + d - 1) % 7];
+    const rec = recorded.has(iso);
+    const cls = ['mcal-cell'];
+    if (iso === currentDate) cls.push('active');
+    if (iso === today) cls.push('is-today');
+    if (iso > today) cls.push('future');
+    if (rec) cls.push('rec');
+    html += `<button class="${cls.join(' ')}" type="button" data-mcal-date="${iso}" aria-label="${mo}월 ${d}일 ${dow}${rec ? ' 기록 있음' : ''}" aria-pressed="${iso === currentDate}"${iso === today ? ' aria-current="date"' : ''}>`
+      + `<span class="mcal-num">${d}</span><span class="mcal-dot" aria-hidden="true"></span></button>`;
+  }
+  const tail = (7 - ((firstDow + daysInMonth) % 7)) % 7;
+  for (let i = 0; i < tail; i++) html += '<span class="mcal-cell blank" aria-hidden="true"></span>';
+  mcalGrid.innerHTML = html;
+  mcalGrid.querySelectorAll('[data-mcal-date]').forEach((btn) => {
+    btn.addEventListener('click', () => loadDay(btn.dataset.mcalDate));
   });
+  if (mcalCard) mcalCard.setAttribute('aria-label', `${y}년 ${mo}월 달력`);
+  if (mcalMonthBtn) mcalMonthBtn.setAttribute('aria-label', `${y}년 ${mo}월 · 다른 달 고르기`);
+}
+
+function shiftMcalMonth(delta) {
+  const [y, m] = mcalMonth.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  mcalMonth = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`;
+  renderMonthCal();
+}
+
+function openMonthPicker() {
+  let pickYear = Number(mcalMonth.slice(0, 4));
+  const todayMonth = store.todayStr().slice(0, 7);
+  const paint = () => {
+    let cells = '';
+    for (let m = 1; m <= 12; m++) {
+      const ym = `${pickYear}-${pad2(m)}`;
+      cells += `<button class="month-pick-btn ${ym === mcalMonth ? 'active' : ''} ${ym === todayMonth ? 'this-month' : ''}" data-pick-month="${ym}" type="button" aria-pressed="${ym === mcalMonth}">${m}월</button>`;
+    }
+    sheetEl.innerHTML = `
+      <div class="sheet-grab"></div>
+      <h3 class="sheet-title">달 고르기</h3>
+      <p class="sheet-desc">보고 싶은 달을 누르면 그 달 달력으로 옮겨 가요.</p>
+      <div class="month-pick-year">
+        <button class="icon-btn" id="pickYearPrev" type="button" aria-label="이전 해">‹</button>
+        <span class="month-pick-year-label">${pickYear}년</span>
+        <button class="icon-btn" id="pickYearNext" type="button" aria-label="다음 해">›</button>
+      </div>
+      <div class="month-pick-grid">${cells}</div>
+      <div class="sheet-actions">
+        <button class="btn btn-primary" data-sheet-close type="button">닫기</button>
+      </div>`;
+    sheetEl.querySelectorAll('[data-sheet-close]').forEach((b) => b.addEventListener('click', closeSheet));
+    $('pickYearPrev').addEventListener('click', () => { pickYear -= 1; paint(); });
+    $('pickYearNext').addEventListener('click', () => { pickYear += 1; paint(); });
+    sheetEl.querySelectorAll('[data-pick-month]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        mcalMonth = btn.dataset.pickMonth;
+        closeSheet();
+        renderMonthCal();
+      });
+    });
+  };
+  openSheet('', paint);
 }
 
 async function ensureWeather(date) {
@@ -1321,7 +1375,7 @@ function renderJournal() {
         });
         editingEntry = false;
         renderJournal();
-        renderDateStrip();
+        renderMonthCal();
         showToast('일기를 저장했어요');
       } catch (e) {
         showToast(storageErrorMessage(e));
@@ -1393,7 +1447,7 @@ function renderJournal() {
           store.deleteEntry(currentDate);
           confirmDeleteEntry = false;
           renderJournal();
-          renderDateStrip();
+          renderMonthCal();
           showToast('일기를 지웠어요');
         } catch (e) {
           showToast('지우지 못했어요');
@@ -1493,7 +1547,7 @@ async function generateDraft() {
   confirmDeleteEntry = false;
   editingEntry = false;
   renderJournal();
-  renderDateStrip();
+  renderMonthCal();
   const msg = source === 'ai-draft' ? (prev ? '사진을 읽어 일기를 다시 썼어요' : '사진을 읽어 일기를 썼어요') : (prev ? '일기를 다시 썼어요' : '일기 초안을 만들었어요');
   showToast(msg);
 }
@@ -2194,7 +2248,7 @@ async function uploadBatch(files) {
         });
         nextDate = dates[0];
       }
-      if (nextDate !== currentDate) { currentDate = nextDate; selectedStopId = null; }
+      if (nextDate !== currentDate) { currentDate = nextDate; selectedStopId = null; mcalMonth = nextDate.slice(0, 7); }
       renderToday();
       ensureWeather(currentDate);
       added.forEach((m) => resolvePlaceForMoment(m));
@@ -2319,7 +2373,7 @@ saveMomentBtn.addEventListener('click', () => {
     pendingPhoto = null;
     pendingDateMode = 'view';
     composer.classList.remove('open');
-    if (targetDate !== currentDate) { currentDate = targetDate; selectedStopId = null; }
+    if (targetDate !== currentDate) { currentDate = targetDate; selectedStopId = null; mcalMonth = targetDate.slice(0, 7); }
     confirmDeleteMomentId = null;
     renderToday();
     ensureWeather(currentDate);
@@ -2352,8 +2406,7 @@ function renderDateHero() {
 }
 
 function renderToday() {
-  datePicker.value = currentDate;
-  renderDateStrip();
+  renderMonthCal();
   renderDateHero();
   renderFrames();
   renderRoute();
@@ -2373,6 +2426,7 @@ function loadDay(dateStr) {
     if (pendingPhoto) { pendingPhoto = null; pendingDateMode = 'view'; composer.classList.remove('open'); }
   }
   currentDate = dateStr;
+  mcalMonth = dateStr.slice(0, 7);
   weatherStatus = store.getWeather(dateStr) ? 'ok' : 'loading';
   renderToday();
   ensureWeather(dateStr).then(() => {
@@ -2626,11 +2680,15 @@ function init() {
     if (!routeMapState || !routeMapState.ok) refreshRouteMap();
   });
 
-  // 날짜 이동
-  $('prevDayBtn').addEventListener('click', () => loadDay(store.shiftDate(currentDate, -1)));
-  $('nextDayBtn').addEventListener('click', () => loadDay(store.shiftDate(currentDate, 1)));
-  $('todayBtn').addEventListener('click', () => loadDay(store.todayStr()));
-  datePicker.addEventListener('change', () => { if (datePicker.value) loadDay(datePicker.value); });
+  // 날짜 이동 (오늘 탭 상단 월간 달력)
+  $('mcalPrev').addEventListener('click', () => shiftMcalMonth(-1));
+  $('mcalNext').addEventListener('click', () => shiftMcalMonth(1));
+  mcalMonthBtn.addEventListener('click', openMonthPicker);
+  $('todayBtn').addEventListener('click', () => {
+    const today = store.todayStr();
+    mcalMonth = today.slice(0, 7);
+    loadDay(today);
+  });
 
   // 홈 화면에 추가
   $('a2hsOpenBtn').addEventListener('click', openA2HSSheet);

@@ -337,14 +337,78 @@ html, body {
   color: #8A8E92;
 }
 
-/* ── Date bar & strip ─────────────────────────────────────── */
+/* ── 오늘 탭: 컴팩트 월간 달력 (C안 · 고정) ──────────────── */
 
-.date-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 8px;
+.mcal { margin: 0 0 8px; }
+.mcal-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+.mcal-nav { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.mcal-arrow {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 30px; min-height: 30px; padding: 0;
+  border-radius: 4px; border: 1.5px solid #2A2C2F; background: #FFFFFF; color: var(--charcoal);
+  font-family: var(--font-mono); font-size: 9.5px; font-weight: 700; line-height: 1;
+  box-shadow: 2px 2px 0 rgba(40, 42, 46, 0.16); cursor: pointer; flex: 0 0 auto;
+  transition: transform 0.1s ease, box-shadow 0.12s ease;
 }
+.mcal-arrow:active { transform: translate(1px, 1px); box-shadow: 0 0 0 rgba(40, 42, 46, 0.16); }
+.mcal-month {
+  display: inline-flex; align-items: center; gap: 5px;
+  min-height: 30px; padding: 0 9px 0 10px;
+  border-radius: 4px; border: 1.5px solid #2A2C2F; background: #FFFFFF; color: var(--charcoal);
+  font-family: var(--font-sans); font-weight: 800; font-size: 12.5px; line-height: 1;
+  letter-spacing: 0.01em; white-space: nowrap;
+  box-shadow: 2px 2px 0 rgba(40, 42, 46, 0.16); cursor: pointer;
+}
+.mcal-month:active { transform: translate(1px, 1px); box-shadow: 0 0 0 rgba(40, 42, 46, 0.16); }
+.mcal-caret { font-family: var(--font-mono); font-size: 10px; font-weight: 700; color: #3D4145; line-height: 1; transform: translateY(-0.5px); }
+.mcal-today {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 30px; padding: 0 12px; border-radius: 999px;
+  border: 1.5px solid #26282B; background: #26282B; color: #F4F4F2;
+  font-family: var(--font-sans); font-weight: 700; font-size: 11.5px; line-height: 1;
+  letter-spacing: 0.01em;
+  box-shadow: 2px 2px 0 rgba(40, 42, 46, 0.22); cursor: pointer; flex: 0 0 auto;
+}
+.mcal-today:active { transform: translate(1px, 1px); box-shadow: 0 0 0 rgba(40, 42, 46, 0.22); }
+.mcal-card {
+  background: rgba(255, 255, 255, 0.9);
+  border: 1.5px solid #2A2C2F; border-radius: 4px;
+  box-shadow: 2px 2px 0 rgba(40, 42, 46, 0.12);
+  padding: 6px 6px 7px;
+}
+.mcal-weekdays, .mcal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; }
+.mcal-weekdays { margin-bottom: 2px; }
+.mcal-weekdays span { text-align: center; padding: 2px 0 3px; font-family: var(--font-sans); font-weight: 600; font-size: 10px; line-height: 1.2; color: var(--muted); }
+.mcal-weekdays span:first-child { color: var(--ink); }
+.mcal-weekdays span:last-child { color: #5A5F63; }
+.mcal-cell {
+  height: 30px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  border: none; border-radius: 3px; background: #F4F4F1; padding: 0; cursor: pointer; line-height: 1;
+  font-family: inherit; color: inherit;
+}
+.mcal-cell.blank { background: transparent; cursor: default; }
+.mcal-num { font-family: var(--font-mono); font-weight: 600; font-size: 11.5px; line-height: 1.15; color: #1C1E20; }
+.mcal-dot { display: block; width: 4px; height: 4px; border-radius: 50%; background: #232528; margin-top: 2px; }
+.mcal-cell:not(.rec) .mcal-dot { visibility: hidden; }
+.mcal-cell.future .mcal-num { color: #B7BABB; }
+.mcal-cell.is-today:not(.active) { box-shadow: inset 0 0 0 1.5px #26282B; }
+.mcal-cell.active { background: #26282B; box-shadow: 2px 2px 0 rgba(40, 42, 46, 0.22); }
+.mcal-cell.active .mcal-num { color: #FFFFFF; }
+.mcal-cell.active .mcal-dot { background: #FFFFFF; }
+
+/* 달 고르기 시트 */
+.month-pick-year { display: flex; align-items: center; justify-content: space-between; margin: 6px 0 10px; }
+.month-pick-year .icon-btn { min-width: 36px; min-height: 36px; }
+.month-pick-year-label { font-family: var(--font-sans); font-weight: 800; font-size: 15px; color: var(--ink); }
+.month-pick-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.month-pick-btn {
+  min-height: 42px; border-radius: 4px; border: 1.5px solid var(--line); background: #FFFFFF;
+  font-family: var(--font-sans); font-weight: 700; font-size: 12.5px; color: var(--ink); cursor: pointer;
+}
+.month-pick-btn.this-month { box-shadow: inset 0 0 0 1.5px #26282B; }
+.month-pick-btn.active { background: #26282B; color: #F4F4F2; border-color: #26282B; }
+
+/* ── 버튼 · 기록 점 ──────────────────────────────────────── */
 
 .icon-btn {
   min-width: 40px;
@@ -368,73 +432,8 @@ html, body {
 }
 .icon-btn:active { transform: translate(1px, 1px); box-shadow: 0 0 0 rgba(40, 42, 46, 0.16); }
 
-.icon-btn.text-btn {
-  font-family: var(--font-sans);
-  font-weight: 700;
-  font-size: 11.5px;
-  background: #26282B;
-  color: #F4F4F2;
-  border-color: #26282B;
-  box-shadow: 2px 2px 0 rgba(40, 42, 46, 0.22);
-}
-
-.date-picker {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 40px;
-  padding: 0 8px;
-  border-radius: 4px;
-  border: 1.5px solid var(--fog);
-  background: #FFFFFF;
-  color: var(--ink);
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color-scheme: light;
-  box-shadow: 2px 2px 0 rgba(40, 42, 46, 0.08);
-}
-
-.date-strip {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  padding: 2px 2px 10px;
-  margin-bottom: 8px;
-  scrollbar-width: none;
-}
-.date-strip::-webkit-scrollbar { display: none; }
-
-.day-pill {
-  flex: 0 0 auto;
-  min-height: 44px;
-  padding: 5px 10px;
-  border-radius: 4px;
-  border: 1.5px solid var(--line);
-  background: #FFFFFF;
-  color: #6E747A;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  cursor: pointer;
-  font-family: var(--font-mono);
-  font-weight: 500;
-  font-size: 11px;
-  line-height: 1.15;
-  transition: all 0.15s ease;
-}
-.day-pill.active {
-  background: #26282B;
-  color: #F4F4F2;
-  border-color: #26282B;
-  box-shadow: 2px 2px 0 rgba(40, 42, 46, 0.2);
-}
-.day-pill .dots { display: flex; gap: 3px; align-items: center; min-height: 5px; }
-
 .dot { width: 5px; height: 5px; border-radius: 50%; background: #8A8E92; opacity: 0.7; display: inline-block; }
 .dot.diary { background: #26282B; opacity: 1; }
-.day-pill.active .dot { background: #F4F4F2; opacity: 0.9; }
-.day-pill.active .dot.diary { background: #FFFFFF; }
 
 /* ── A2HS banner ──────────────────────────────────────────── */
 
