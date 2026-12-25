@@ -24,7 +24,7 @@ export const MAX_CUTS_PER_DAY = 10;
   비어 있거나 호출이 실패하면 기존처럼 draft.js 로컬 초안으로 자동 폴백합니다.
   Anthropic API 키는 Worker 시크릿(env.ANTHROPIC_API_KEY)에만 있고 여기에는 넣지 않습니다.
 */
-export const WORKER_URL = '';
+export const WORKER_URL = 'https://film-diary-worker.jayjonggoo.workers.dev';
 
 // 로컬 초안 템플릿 버전. 이보다 낮은(또는 표시가 없는) local-draft 는 새로고침 때 한 번 새 템플릿으로 갈아 끼운다.
 // v7: 45분 이내 연속 컷 한 장면 묶기 + 상투어 제거 + 날씨 첫 문단 짧게
