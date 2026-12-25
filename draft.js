@@ -1,16 +1,18 @@
 /*
-  오늘의 필름 일기 · 감성 일기 초안 만들기 (draft.js)
+  오늘의 필름 일기 · 일기 초안 만들기 (draft.js · film-diary-shell-v7)
 
-  서버의 사진 판독 AI(Gemini Vision)가 아직 연결되지 않아,
+  서버의 사진 판독 AI(Claude Haiku 5.5)가 아직 연결되지 않았을 때,
   올린 사진의 '시간 · 장소 · 날씨 · 메모'만으로 손글씨 일기 초안을 만듭니다.
 
-  문장 규칙
-  - 하루는 오늘 날씨(최저·최고 기온, 하늘 상태, 장소, 요일, 시간대)로 연다.
-  - 사진 컷은 시각(shoot_at 또는 time_str) 오름차순으로 이어 쓴다.
-  - 근무일지처럼 '12:16, 장소에서 메모.' 로 나열하지 않고,
-    시간대와 자연스러운 말(~했다)로 감성 일기체를 만든다.
-  - 사진에 메모가 있으면 그 메모를 중심으로 문장을 완성하고,
-    메모가 없으면 시간과 장소만으로 조용한 한 장면을 남긴다.
+  문장 규칙 (2026-12-25 개편)
+  - 첫 문단은 오늘 날씨(최저·최고 기온, 하늘 상태, 요일)로 짧고 담백하게 연다.
+    예: "최저 영하 6도, 낮에도 2도에 머문 흐린 월요일."
+  - 45분 이내의 연속 컷은 반드시 하나의 장면(1문단)으로 묶고,
+    "7분 뒤", "잠시 후", "밥을 먹고 나서"처럼 실제 시간 간격과 흐름으로 잇는다.
+  - 같은 외출 안에서 동네가 바뀌어도 첫 동네 하나로 통일한다.
+  - "점심 무렵" 같은 시간대 단어를 문단마다 반복하지 않는다.
+  - 복붙형 감성 클리셰("하루가 지나고 나면…", "작은 한 끼가 하루의 한가운데를…",
+    "별일 아닌 듯 지나갔지만…")를 쓰지 않는다. 담백하고 훅하는 ~했다 일기체.
   - 사진 속에 없는 사물·사건은 지어내지 않는다.
 
   buildLocalDraft({ date, moments, weather, tone, avoid }) → { title, mood, body }
@@ -18,6 +20,7 @@
 
 const DAY_NAMES = ['일', '월', '화', '수', '목', '금', '토'];
 const KO_NUM = ['', '한', '두', '세', '네', '다섯', '여섯', '일곱', '여덟', '아홉', '열'];
+const SCENE_MERGE_MINUTES = 45; // 이 간격 안의 연속 컷은 한 장면(1문단)으로 묶는다
 
 function koCount(n) {
   return KO_NUM[n] || String(n);
@@ -71,17 +74,17 @@ function sortMoments(list) {
 
 function bucketOf(min) {
   if (min === null || min === undefined) return null;
-  if (min < 300) return { id: '새벽', phrase: '새벽', lead: '새벽에는', opening: '새벽', morning: true };
-  if (min < 480) return { id: '이른 아침', phrase: '이른 아침', lead: '이른 아침에는', opening: '아침', morning: true };
-  if (min < 660) return { id: '오전', phrase: '오전', lead: '오전에는', opening: '오전', morning: true };
-  if (min < 810) return { id: '점심 무렵', phrase: '점심 무렵', lead: '점심 무렵에는', opening: '낮' };
-  if (min < 1020) return { id: '오후', phrase: '오후', lead: '오후에는', opening: '오후' };
-  if (min < 1110) return { id: '해 질 녘', phrase: '해 질 녘', lead: '해 질 녘에는', opening: '저녁 무렵' };
-  if (min < 1260) return { id: '저녁', phrase: '저녁', lead: '저녁에는', opening: '저녁' };
-  return { id: '밤', phrase: '밤', lead: '밤에는', opening: '밤' };
+  if (min < 300) return { id: '새벽', word: '새벽', opening: '새벽', morning: true };
+  if (min < 480) return { id: '이른 아침', word: '이른 아침', opening: '아침', morning: true };
+  if (min < 660) return { id: '오전', word: '오전', opening: '오전', morning: true };
+  if (min < 810) return { id: '점심', word: '점심', opening: '낮', morning: false };
+  if (min < 1020) return { id: '오후', word: '오후', opening: '오후', morning: false };
+  if (min < 1110) return { id: '해 질 녘', word: '해 질 녘', opening: '저녁 무렵', morning: false };
+  if (min < 1260) return { id: '저녁', word: '저녁', opening: '저녁', morning: false };
+  return { id: '밤', word: '밤', opening: '밤', morning: false };
 }
 
-const NO_BUCKET = { id: '', phrase: '그 순간', lead: '그 순간', opening: '하루', morning: false };
+const NO_BUCKET = { id: '', word: '그날', opening: '하루', morning: false };
 
 function exactTimeKo(min) {
   if (min === null || min === undefined) return '';
@@ -91,16 +94,12 @@ function exactTimeKo(min) {
   if (h < 5) pfx = '새벽 ';
   else if (h < 8) pfx = '아침 ';
   else if (h < 12) pfx = '오전 ';
-  else if (h < 18) pfx = h === 12 ? '' : '오후 ';
+  else if (h === 12) pfx = '낮 ';
+  else if (h < 18) pfx = '오후 ';
   else if (h < 21) pfx = '저녁 ';
   else pfx = '밤 ';
   const h12 = h > 12 ? h - 12 : h;
   return `${pfx}${h12}시${mm ? ` ${mm}분` : ''}쯤`;
-}
-
-// 정각·30분 단위가 아닌 시각은 가끔 문장에 자연스럽게 곁들인다 (12시 16분쯤 ...)
-function canUseExact(min) {
-  return min !== null && min !== undefined && min % 30 !== 0;
 }
 
 /* ── 메모 다듬기 ──────────────────────────────────────────── */
@@ -223,6 +222,26 @@ const VERB_TOKENS = {
 
 const ONO_RE = /^(쉭쉭|쉭|슥삭|후루룩|후룩|냠냠|냐미|와구와구|흡입|흡흡)$/;
 
+// "~기" 활동 명사구 → "~며" (음식 기다리기 → 음식을 기다리며, 산책하기 → 산책하며)
+const GI_ENDINGS = ['하기', '기다리기', '마시기', '먹기', '찍기', '읽기', '듣기', '보기', '달리기', '걷기', '자기', '일어나기', '씻기'];
+const GI_IRREGULAR = { '걷': '걸', '듣': '들', '묻': '물' };
+
+function parseGiLead(tokens) {
+  if (!tokens.length) return null;
+  const last = tokens[tokens.length - 1];
+  if (last.length < 3) return null;
+  const ending = GI_ENDINGS.find((e) => last.endsWith(e));
+  if (!ending) return null;
+  let stem = last.slice(0, -1); // ~기 제거
+  if (GI_IRREGULAR[stem]) stem = GI_IRREGULAR[stem];
+  const verb = `${stem}며`; // 하며 / 기다리며 / 마시며 / 찍으며 …
+  const prefix = tokens.slice(0, -1);
+  if (!prefix.length) return verb;
+  const head = prefix.slice(0, -1);
+  const tail = withObjParticle(prefix[prefix.length - 1]);
+  return [...head, tail, verb].join(' ');
+}
+
 function convertVerbToken(last) {
   if (!last) return null;
   if (VERB_TOKENS[last]) return VERB_TOKENS[last];
@@ -316,6 +335,12 @@ function parseMemo(raw, text, bucket) {
   const tokens = text.split(/\s+/).filter(Boolean);
   const last = tokens[tokens.length - 1];
 
+  // 0) "~기" 활동 명사구 (음식 기다리기 / 산책하기 / 커피 마시기) → "음식을 기다리며"
+  const giLead = parseGiLead(tokens);
+  if (giLead) {
+    return { primaries: [], openingCore: null, tag: tagRaw, neg, giLead };
+  }
+
   // 1) 이미 ~다 / ~요 로 끝난 문장은 그대로 일기체에 맞춰 쓴다
   const spoken = convertSpokenSentence(text);
   if (spoken) {
@@ -347,7 +372,7 @@ function parseMemo(raw, text, bucket) {
 
   // 3) 명사구 메모 ("아침 커피", "어깨 운동 70분", "한강 산책" ...)
   let phrase = text;
-  const TIME_ALIAS = { '새벽': '새벽', '아침': '이른 아침', '오전': '오전', '점심': '점심 무렵', '점심시간': '점심 무렵', '오후': '오후', '해질녘': '해 질 녘', '저녁': '저녁', '밤': '밤' };
+  const TIME_ALIAS = { '새벽': '새벽', '아침': '이른 아침', '오전': '오전', '점심': '점심', '점심시간': '점심', '오후': '오후', '해질녘': '해 질 녘', '저녁': '저녁', '밤': '밤' };
   if (tokens.length > 1 && bucket && TIME_ALIAS[tokens[0]] === bucket.id) {
     phrase = tokens.slice(1).join(' ');
   }
@@ -364,15 +389,15 @@ function parseMemo(raw, text, bucket) {
   const objP = withObjParticle(phrase);
   const objRo = withRoParticle(phrase);
   const CATS = {
-    drink: { primaries: [`${objP} 마셨다`, `${objP} 여유롭게 마셨다`], opening: `${objRo} 하루를 열었다` },
-    food: { primaries: [`${objP} 먹었다`, `${objP} 맛있게 먹었다`], opening: `${objRo} 하루를 열었다` },
-    walk: { primaries: [`${objP} 하며 느긋한 시간을 보냈다`, `${objP} 하며 한 박자 쉬어 갔다`], opening: null },
-    exercise: { primaries: [`${objP} 해냈다`, `${objP} 끝까지 채웠다`, `${objP} 마무리했다`], opening: null },
-    rest: { primaries: [`${objP} 여유롭게 즐겼다`, `${objP} 느긋하게 보냈다`], opening: null },
-    work: { primaries: [`${objP} 마쳤다`, `${objP} 차분히 해냈다`], opening: null },
-    gift: { primaries: [`${objP} 챙겼다`, `${objP} 준비했다`], opening: null },
-    photo: { primaries: [`${objP} 남겼다`, `${objP} 오늘의 한 장면으로 담아 두었다`], opening: null },
-    generic: { primaries: [`${objP} 남겼다`, `${objP} 오늘의 한 장면으로 남겨 두었다`], opening: null },
+    drink: { primaries: [`${objP} 마셨다`, `${objP} 천천히 마셨다`, `${objP} 맛있게 마셨다`], opening: `${objRo} 하루를 열었다` },
+    food: { primaries: [`${objP} 먹었다`, `${objP} 맛있게 먹었다`, `${objP} 든든히 먹었다`], opening: `${objRo} 하루를 열었다` },
+    walk: { primaries: [`${objP} 했다`, `${objP} 천천히 했다`, `${objP} 하고 왔다`], opening: null },
+    exercise: { primaries: [`${objP} 해냈다`, `${objP} 끝까지 마쳤다`, `${objP} 마무리했다`], opening: null },
+    rest: { primaries: [`${objP} 즐겼다`, `${objP} 느긋하게 보냈다`, `${objP} 하고 왔다`], opening: null },
+    work: { primaries: [`${objP} 마쳤다`, `${objP} 끝냈다`, `${objP} 해냈다`], opening: null },
+    gift: { primaries: [`${objP} 챙겼다`, `${objP} 준비했다`, `${objP} 마련했다`], opening: null },
+    photo: { primaries: [`${objP} 남겼다`, `${objP} 담았다`, `${objP} 찍었다`], opening: null },
+    generic: { primaries: [`${objP} 남겼다`, `${objP} 적어 두었다`, `${objP} 그대로 남겼다`], opening: null },
   };
   const cat = CATS[tag] || CATS.generic;
   let primaries = cat.primaries;
@@ -384,22 +409,12 @@ function parseMemo(raw, text, bucket) {
   return { primaries, openingCore: cat.opening, tag, neg };
 }
 
-/* ── 날씨 문장 ────────────────────────────────────────────── */
+/* ── 날씨 · 첫 문단 (짧고 담백하게) ───────────────────────── */
 
 function koTempDegree(n) {
   const v = Math.round(Number(n));
   if (!isFinite(v)) return '';
   return v < 0 ? `영하 ${Math.abs(v)}도` : `${v}도`;
-}
-
-function weatherTempRange(weather) {
-  if (!weather) return '';
-  const hasMin = typeof weather.tmin === 'number' && isFinite(weather.tmin);
-  const hasMax = typeof weather.tmax === 'number' && isFinite(weather.tmax);
-  if (hasMin && hasMax) return `최저 ${koTempDegree(weather.tmin)}에서 낮 최고 ${koTempDegree(weather.tmax)}`;
-  if (hasMax) return `낮 최고 ${koTempDegree(weather.tmax)}`;
-  if (hasMin) return `최저 ${koTempDegree(weather.tmin)}`;
-  return '';
 }
 
 function conditionAdjective(label) {
@@ -421,326 +436,250 @@ function conditionAdjective(label) {
   return l;
 }
 
-function weatherGroup(label) {
-  const l = String(label || '');
-  if (l.includes('천둥')) return 'thunder';
-  if (l.includes('눈')) return 'snow';
-  if (l.includes('비') || l.includes('소나기') || l.includes('이슬비')) return 'rain';
-  if (l.includes('안개')) return 'fog';
-  if (l.includes('맑') || l.includes('구름 조금')) return 'clear';
-  if (l.includes('흐림') || l.includes('구름')) return 'cloudy';
-  return 'any';
-}
+function buildOpening(ctx, bias) {
+  const { tone, weekday, place, season, weather, month } = ctx;
+  const label = String((weather && weather.label) || '').trim();
+  const tmin = weather && typeof weather.tmin === 'number' && isFinite(weather.tmin) ? Math.round(weather.tmin) : null;
+  const tmax = weather && typeof weather.tmax === 'number' && isFinite(weather.tmax) ? Math.round(weather.tmax) : null;
+  const cond = conditionAdjective(label);
+  const condBit = cond ? `${cond} ` : '';
+  const cold = tmax !== null && tmax <= 5;
 
-const MOOD_POOL = {
-  감성: {
-    clear: [
-      '{season} 햇살이 유난히 또렷하게 내려앉아 있었다.',
-      '하늘은 맑게 트여 있었고, 공기가 한결 가볍게 느껴졌다.',
-      '{season} 햇살이 하루를 천천히 데워 주는 듯했다.',
-    ],
-    cloudy: [
-      '{season} 구름이 하늘에 잔잔하게 내려앉아 있었다.',
-      '하늘은 차분하게 흐려 있었고, 공기도 한결 조용하게 가라앉아 있었다.',
-      '흐린 하늘 아래로 {season}의 공기가 담담하게 깔려 있었다.',
-    ],
-    rain: [
-      '{season}비가 가늘게 내려앉아 거리의 공기가 한결 촉촉했다.',
-      '비 내리는 하늘 아래로 하루의 공기가 차분하게 가라앉아 있었다.',
-    ],
-    snow: [
-      '눈 내리는 하늘 아래 세상이 한결 조용해 보였다.',
-      '{season} 눈이 소리 없이 내려앉아 하루 전체가 포근하게 느껴졌다.',
-    ],
-    fog: [
-      '안개가 낀 바깥은 뿌옇게 가라앉아 있었다.',
-      '안개 덕분에 하루의 경계가 한층 부드럽게 느껴졌다.',
-    ],
-    thunder: [
-      '천둥이 치는 하늘 아래로 공기가 무겁게 가라앉아 있었다.',
-      '천둥번개가 지나간 뒤의 공기는 한결 씻긴 듯했다.',
-    ],
-    any: [
-      '하루의 공기가 잔잔하게 가라앉아 있었다.',
-      '바깥 공기가 오늘의 표정을 조용히 만들어 주었다.',
-    ],
-  },
-  담백: {
-    clear: ['하늘은 맑았고 바깥은 밝았다.', '날씨는 맑아 하루가 산뜻했다.'],
-    cloudy: ['하늘은 흐린 채로 하루가 흘러갔다.', '바깥은 하루 종일 흐려 있었다.'],
-    rain: ['비가 내려 바깥 공기는 젖어 있었다.', '하루 종일 비가 오락가락했다.'],
-    snow: ['눈이 내려 바깥은 조용했다.', '눈이 쌓일 듯 하늘은 회색이었다.'],
-    fog: ['안개가 끼어 앞이 흐릿했다.'],
-    thunder: ['천둥이 치는 하루였다.'],
-    any: ['오늘은 이 날씨대로 하루가 흘러갔다.', '날씨는 그대로 오늘의 배경이 되어 주었다.'],
-  },
-  유쾌: {
-    clear: ['날씨까지 괜히 기분 좋게 맑아 줬다.', '맑은 하늘 덕분에 발걸음도 절로 가벼웠다.'],
-    cloudy: ['하늘은 흐려도 기분만은 맑게 가기로 했다.', '흐린 날치고는 꽤 괜찮은 하루였다.'],
-    rain: ['비가 와도 오늘은 나름 부지런히 굴렀다.', '비 소리를 배경음처럼 깔고 하루가 굴러갔다.'],
-    snow: ['눈이 내려서 하루가 살짝 포근해 보였다.', '눈 덕분에 평범한 하루가 조금 특별해졌다.'],
-    fog: ['안개가 꽤 짙었지만 길은 기억으로 찾아갔다.'],
-    thunder: ['천둥까지 끼어들 만큼 오늘은 시끌벅적했다.'],
-    any: ['날씨는 참고, 하루는 내 멋대로 흘러갔다.', '날씨까지 내 편은 아니었지만 그럭저럭 좋은 하루였다.'],
-  },
-};
-
-const COLD_POOL = {
-  감성: ['찬 공기가 옷깃 사이로 스몄지만, 하루는 조용히 이어졌다.', '차가운 공기 속에서도 하루의 온기는 잔잔하게 남아 있었다.'],
-  담백: ['바깥은 꽤 차가웠다.', '찬 바람이 불었다.'],
-  유쾌: ['찬 공기에 코끝이 시릴 만큼 추웠지만 하루는 나름 신나게 굴러갔다.', '쌀쌀한 공기를 뚫고 나름 부지런히 움직였다.'],
-};
-
-function moodSentence(tone, weather, season, bias, weatherAvailable) {
-  const group = weatherAvailable ? weatherGroup(weather && weather.label) : 'any';
-  let pool = (MOOD_POOL[tone][group] || MOOD_POOL[tone].any || []).slice();
-  const cold = weather && ((typeof weather.tmin === 'number' && weather.tmin <= 0) || (typeof weather.tmax === 'number' && weather.tmax <= 5));
-  if (cold && group !== 'snow') pool = pool.concat(COLD_POOL[tone] || []);
-  if (!pool.length) pool = MOOD_POOL[tone].any;
-  return pickArr(pool, bias).replace(/\{season\}/g, season);
-}
-
-function weatherLeadSentence({ tone, temp, cond, place, weekday, dayPart }) {
-  const pOf = place ? `${place}의 ` : '';
-  const cOf = cond ? `${cond} ` : '';
-  const wd = `${weekday} ${dayPart}`;
-  const core1 = `${temp ? temp + ', ' : ''}${cOf}${pOf}${wd}.`;
-  const core2 = place ? `${temp ? temp + ', ' : ''}${cOf}${weekday}의 ${place}.` : core1;
-  const core3 = temp ? `${temp}. ${wd}, ${cOf}${place || '하루'}.` : `${wd}, ${cOf}${place || '하루'}.`;
-  if (tone === '유쾌') {
-    return pickArr([core1.replace(/\.$/, '!'), core2.replace(/\.$/, '!'), core3], 0);
+  let pool;
+  if (tmin !== null && tmax !== null) {
+    const a = `최저 ${koTempDegree(tmin)}, ${cold ? '낮에도' : '낮 최고'} ${koTempDegree(tmax)}에 머문 ${condBit}${weekday}.`;
+    const b = `최저 ${koTempDegree(tmin)}, 최고 ${koTempDegree(tmax)}. ${condBit}${weekday}.`;
+    const c = `${condBit}${weekday}, 기온은 최저 ${koTempDegree(tmin)}에서 최고 ${koTempDegree(tmax)}까지.`;
+    pool = tone === '담백' ? [b, c, a] : tone === '유쾌' ? [c, a, b] : [a, b, c];
+  } else if (tmax !== null) {
+    const a = `낮에도 ${koTempDegree(tmax)}에 머문 ${condBit}${weekday}.`;
+    const b = `최고 ${koTempDegree(tmax)}까지 오른 ${condBit}${weekday}.`;
+    pool = tone === '담백' ? [b, a] : [a, b];
+  } else if (tmin !== null) {
+    const a = `최저 ${koTempDegree(tmin)}까지 내려간 ${condBit}${weekday}.`;
+    const b = `아침 최저 ${koTempDegree(tmin)}의 ${condBit}${weekday}.`;
+    pool = tone === '담백' ? [b, a] : [a, b];
+  } else if (cond) {
+    const a = `하늘은 ${cond} ${weekday}.`;
+    const b = `${cond} ${weekday}.`;
+    pool = tone === '유쾌' ? [b, a] : [a, b];
+  } else {
+    // 날씨 정보가 없을 때: 날짜·계절로 담백하게
+    const a = place ? `${seasonAdjective(season)} ${weekday}, ${place}의 하루.` : `${seasonAdjective(season)} ${weekday}.`;
+    const b = place ? `${month}월의 ${weekday}, ${place}.` : `${month}월의 ${weekday}.`;
+    pool = tone === '담백' ? [b, a] : [a, b];
   }
-  return pickArr([core1, core2, core3], 0);
+  return pickArr(pool, bias);
 }
 
-function seasonalLeadSentence({ tone, weekday, dayPart, place, month, season }, bias) {
-  const pAt = place ? `${place}에서 ` : '';
-  const sAdj = seasonAdjective(season);
-  const variants = {
-    감성: [
-      `${sAdj} ${weekday} ${dayPart}, ${pAt}하루가 천천히 시작됐다.`,
-      `${month}월의 ${weekday} ${dayPart}. ${pAt}하루가 조용히 열렸다.`,
-      `${weekday} ${dayPart}의 ${place || '하루'}. 바깥 공기가 잔잔하게 가라앉아 있었다.`,
-    ],
-    담백: [
-      `${weekday} ${dayPart}, ${pAt}하루가 평소처럼 흘러갔다.`,
-      `${month}월 ${weekday}. ${pAt}오늘의 기록을 적어 보았다.`,
-      `${sAdj} ${weekday} ${dayPart}. ${pAt}별다른 일 없이 하루가 시작됐다.`,
-    ],
-    유쾌: [
-      `${weekday} ${dayPart}, ${pAt}하루가 시작됐다!`,
-      `${sAdj} ${weekday} ${dayPart}, ${pAt}오늘도 어김없이 하루가 굴러갔다.`,
-      `${month}월의 ${weekday}. ${pAt}날씨 기록은 없어도 하루는 내 멋대로 흘러갔다.`,
-    ],
-  };
-  return pickArr(variants[tone], bias);
-}
+/* ── 장면(문단) 만들기 ─────────────────────────────────────── */
 
-/* ── 문단 만들기 ──────────────────────────────────────────── */
-
-function pickArr(list, bias = 0) {
+// seed 를 그대로 리스트 인덱스로 쓴다: 첫 초안(bias 0)은 늘 0번 문형 → 문장이 예측 가능하고,
+// '다시 쓰기'(avoid 재시도)에서는 bias 가 올라가며 다른 문형으로 바뀐다.
+function pickArr(list, seed = 0) {
   if (!Array.isArray(list) || !list.length) return '';
-  if (list.length === 1) return list[0];
-  const base = Math.floor(Math.random() * list.length);
-  const idx = (((base + bias) % list.length) + list.length) % list.length;
+  const n = list.length;
+  const idx = ((Math.floor(seed) % n) + n) % n;
   return list[idx];
 }
 
-const REFLECT = {
-  generic: {
-    감성: [
-      '그 장면은 오늘의 종이 위에 잔잔하게 남았다.',
-      '별일 아닌 듯 지나갔지만, 돌아보면 꽤 다정한 순간이었다.',
-      '이 순간의 공기를 오래 기억하고 싶어 한 장 남겨 두었다.',
-      '하루가 지나고 나면 더 선명하게 떠오를 것 같은 장면이었다.',
-      '한 박자 쉬어 간 듯한 시간이 오늘의 페이지에 조용히 앉았다.',
-      '지나고 나니 여운이 꽤 오래 남았다.',
-    ],
-    담백: [
-      '그렇게 오늘의 한 장면이 하나 더 기록됐다.',
-      '짧게 적어 둔 메모로도 그때의 분위기는 충분히 남는다.',
-      '오늘의 한 컷으로 남겨 두었다.',
-      '오늘의 기록은 이렇게 한 줄씩 채워졌다.',
-    ],
-    유쾌: [
-      '오늘의 필름에 또 한 컷을 채워 넣었다.',
-      '나중에 다시 봐도 웃음이 날 것 같은 한 컷이다.',
-      '꽤 괜찮은 하루의 조각이었다.',
-      '오늘의 수집품이 하나 늘었다.',
-    ],
-  },
-  gift: {
-    감성: [
-      '하루 한가운데서 건네받은 마음 하나에 오후의 공기가 꽤 가벼워졌다.',
-      '뜻밖의 온기가 하루의 중간을 부드럽게 채워 주었다.',
-    ],
-    담백: ['하루 중간에 오간 마음 하나가 꽤 고마웠다.', '평소 같지 않은 한 가지가 하루에 작은 온기를 더했다.'],
-    유쾌: ['이런 깜짝 선물은 언제 받아도 기분이 좋다.', '갑자기 생긴 선물 덕분에 오늘 점수가 확 올라갔다.'],
-  },
+const WORD_TENS = ['', '열', '스무', '서른', '마흔', '쉰'];
+const WORD_TENS_WITH = ['', '열', '스물', '서른', '마흔', '쉰'];
+const WORD_ONES = ['', '한', '두', '세', '네', '다섯', '여섯', '일곱', '여덟', '아홉'];
+
+function wordUnder60(n) {
+  if (n <= 0) return '';
+  const tens = Math.floor(n / 10);
+  const ones = n % 10;
+  if (tens === 0) return WORD_ONES[ones];
+  if (ones === 0) return WORD_TENS[tens];
+  return WORD_TENS_WITH[tens] + WORD_ONES[ones];
+}
+
+// 20 → "스무 분", 7 → "일곱 분", 90 → "한 시간 반"·"1시간 30분" 대신 자연스러운 말로
+function koreanMinuteDuration(n) {
+  n = Math.round(n);
+  if (n <= 0) return '';
+  if (n < 60) return `${wordUnder60(n)} 분`;
+  const h = Math.floor(n / 60);
+  const m = n % 60;
+  if (n === 60) return '한 시간';
+  if (n === 90) return '한 시간 반';
+  return m ? `${h}시간 ${wordUnder60(m)} 분` : `${h}시간`;
+}
+
+const WRAP_TAILS = {
   food: {
-    감성: ['한 끼가 속을 든든하게 채워 주었다.', '작은 한 끼가 하루의 한가운데를 부드럽게 받쳐 주었다.'],
-    담백: ['한 끼를 챙기고 나니 하루가 조금 더 안정됐다.', '배를 채우고 나니 다시 움직일 힘이 났다.'],
-    유쾌: ['역시 먹는 게 제일 좋다.', '한 끼 잘 먹었으면 오늘은 절반은 성공이다.'],
+    감성: ['꽤 알찬 한 끼였다.', '배를 든든히 채운 외출이었다.'],
+    담백: ['짧게 먹고 나온 한 끼였다.', '한 끼를 챙기고 나온 짧은 외출이었다.'],
+    유쾌: ['배부르니 만사가 다 좋다.', '짧게 먹고 제대로 채웠다.'],
   },
   drink: {
-    감성: ['한 잔의 여유가 하루를 부드럽게 만들어 주었다.', '잠깐 기울인 한 잔이 오늘의 속도를 살짝 늦춰 주었다.'],
-    담백: ['한 잔을 마시고 나니 잠시 숨을 돌릴 수 있었다.', '잠깐의 여유가 하루에 보탬이 됐다.'],
-    유쾌: ['한 잔의 여유는 언제나 옳다.', '이 한 잔 덕분에 오늘의 난이도가 살짝 내려갔다.'],
+    감성: ['잠깐이었지만 괜찮은 한 잔이었다.', '짧은 틈에 챙긴 한 잔이었다.'],
+    담백: ['짧게 한 잔을 마시고 나왔다.', '잠깐 들러 한 잔을 마셨다.'],
+    유쾌: ['한 잔의 여유는 언제나 옳다.', '잠깐이지만 기분은 올라갔다.'],
   },
-  exercise: {
-    감성: ['몸을 움직이고 나니 하루가 한결 가볍게 느껴졌다.', '땀 흘린 시간이 오늘의 페이지를 꽤 단단하게 채워 주었다.'],
-    담백: ['운동을 마치고 나니 몸이 조금 개운했다.', '오늘 할 운동을 해내고 나니 뿌듯했다.'],
-    유쾌: ['오늘 운동 인증 완료, 몸이 아주 뿌듯하다.', '역시 땀 흘리면 기분이 확 좋아진다.'],
+  gift: {
+    감성: ['짧은 사이 마음까지 챙긴 외출이었다.', '짧게 다녀왔지만 선물까지 챙겼다.'],
+    담백: ['짧게 다녀와 선물을 챙겼다.', '짧은 외출이었다.'],
+    유쾌: ['이런 건 짧아도 기분이 좋다.', '선물 하나 챙겨 돌아왔다.'],
   },
   walk: {
-    감성: ['발걸음이 닿는 대로 걷다 보니 어느새 마음이 가벼워졌다.', '그렇게 발길이 닿은 곳에서 한 박자 쉬어 갔다.'],
-    담백: ['천천히 걸으며 주변을 둘러봤다.', '그렇게 한참을 걷고 나니 기분이 괜찮았다.'],
-    유쾌: ['산책은 언제나 정답이다.', '걷다 보니 하루가 조금 다르게 보였다.'],
+    감성: ['짧아도 제대로 걸어 본 산책이었다.', '잠깐이지만 바람을 쐬고 왔다.'],
+    담백: ['짧게 걸었다.', '잠깐 걸어 보고 돌아왔다.'],
+    유쾌: ['짧아도 걷길 잘했다.', '바람 쐬고 오니 기분이 낫다.'],
   },
-  rest: {
-    감성: ['잠시 쉬어 간 시간이 생각보다 넉넉하게 느껴졌다.', '아무것도 하지 않은 시간이 오늘을 조금 더 다정하게 만들었다.'],
-    담백: ['잠시 쉬고 나니 한결 편안했다.', '쉬는 시간도 하루의 일부였다.'],
-    유쾌: ['쉬는 것도 실력이다. 오늘은 그 실력을 발휘했다.', '잠깐의 휴식으로 오늘의 배터리가 충전됐다.'],
+  exercise: {
+    감성: ['짧게 몰아친 운동이었다.', '짧은 시간에 땀까지 챙겼다.'],
+    담백: ['짧게 운동했다.', '간단하지만 운동했다.'],
+    유쾌: ['짧게 한 판, 땀은 제대로 났다.', '운동 인증 완료.'],
   },
   work: {
-    감성: ['해야 할 일의 한 갈래가 이렇게 조용히 지나갔다.', '집중한 시간만큼 하루가 차분하게 쌓였다.'],
-    담백: ['해야 할 일을 하나 해내고 나니 마음이 놓였다.', '그렇게 오늘의 할 일 하나가 마무리됐다.'],
-    유쾌: ['할 일 하나 처리 완료, 속이 시원하다.', '오늘도 차근차근 잘 굴러갔다.'],
+    감성: ['짧게 끝낸 볼일이었다.', '금방 마친 짧은 일정이었다.'],
+    담백: ['짧게 볼일을 봤다.', '잠깐 다녀온 볼일이었다.'],
+    유쾌: ['일 하나 처리 완료.', '짧게 끝내고 나오니 속이 시원하다.'],
+  },
+  rest: {
+    감성: ['짧게 쉬어 간 시간이었다.', '잠깐이지만 제대로 쉬었다.'],
+    담백: ['잠깐 쉬었다.', '짧게 쉬어 갔다.'],
+    유쾌: ['짧게 쉬는 것도 실력이다.', '잠깐 충전 완료.'],
   },
   photo: {
-    감성: ['오늘을 잊지 않으려고 한 장 남겨 두었다.', '이 장면을 오래 간직하고 싶어 조용히 한 컷 담았다.'],
-    담백: ['오늘의 한 컷으로 남겨 두었다.', '잊지 않도록 사진으로 남겨 두었다.'],
-    유쾌: ['오늘의 필름에 한 컷 추가 완료.', '이건 나중에 봐도 재밌을 컷이다.'],
+    감성: ['짧은 외출에 한 장을 제대로 남겼다.', '잠깐이었지만 한 컷은 충실했다.'],
+    담백: ['짧은 외출에서 한 장을 남겼다.', '한 컷을 남기고 왔다.'],
+    유쾌: ['한 컷 건지고 왔다.', '짧은 외출에 한 컷 추가 완료.'],
+  },
+  generic: {
+    감성: ['짧았지만 알찬 외출이었다.', '잠깐이었지만 헛걸음은 아니었다.'],
+    담백: ['짧은 외출이었다.', '잠깐 다녀왔다.'],
+    유쾌: ['짧고 굵게 다녀왔다.', '금방 다녀왔지만 내용은 있었다.'],
   },
 };
 
-function momentFrames({ tone, min, bucket, place, core }) {
-  const fromP = place ? `${place}에서 ` : '';
-  const atP = place ? `${place}에서의 ` : '';
-  const exact = canUseExact(min) ? exactTimeKo(min) : '';
-  const ph = bucket.phrase;
-  if (tone === '담백') {
-    const list = [`${bucket.lead} ${fromP}${core}.`];
-    if (exact) list.push(`${exact}, ${fromP}${core}.`);
-    list.push(`${ph}${place ? ', ' + place + '에서' : ''} ${core}.`);
-    return list;
-  }
-  if (tone === '유쾌') {
-    const list = [`${bucket.lead} ${fromP}${core}.`];
-    if (exact) list.push(`${exact}, ${fromP}${core}.`);
-    list.push(`${atP}${ph} 한 컷! ${core}.`);
-    return list;
-  }
-  const list = [`${bucket.lead} ${fromP}${core}.`];
-  if (exact) list.push(`${exact}, ${fromP}${core}.`);
-  if (place) list.push(`${ph}의 ${place}. ${core}.`);
-  list.push(`${atP}${ph}, ${core}.`);
-  return list;
+const SCENE_TAG_RANK = { food: 1, exercise: 2, gift: 3, walk: 4, drink: 5, work: 6, rest: 7, photo: 8, generic: 9 };
+
+function pickSceneTag(tags) {
+  const present = tags.filter((t) => t && t !== 'generic');
+  if (!present.length) return 'generic';
+  return present.slice().sort((a, b) => (SCENE_TAG_RANK[a] || 99) - (SCENE_TAG_RANK[b] || 99))[0];
 }
 
-function buildMoment(p, idx, ctx, bias) {
-  const { tone, season } = ctx;
-  const min = p.min;
-  const bucket = p.bucket || NO_BUCKET;
+// 45분 이내 연속 컷끼리 한 장면(1문단)으로 묶는다.
+function buildScenes(list) {
+  const scenes = [];
+  for (const p of list) {
+    const last = scenes[scenes.length - 1];
+    if (last && p.min !== null && p.min !== undefined) {
+      const prev = last[last.length - 1];
+      if (prev.min !== null && prev.min !== undefined) {
+        const gap = p.min - prev.min;
+        if (gap >= 0 && gap <= SCENE_MERGE_MINUTES) {
+          last.push(p);
+          continue;
+        }
+      }
+    }
+    scenes.push([p]);
+  }
+  return scenes;
+}
+
+function timePhraseFor(p, bias) {
+  if (p.min === null || p.min === undefined) return '';
+  const b = p.bucket || NO_BUCKET;
+  const cand = [`${b.word}쯤`, exactTimeKo(p.min)];
+  return pickArr(cand, bias);
+}
+
+function connectorFor(prevTag, gap, seed) {
+  let pool;
+  if (prevTag === 'food') pool = ['밥을 먹고 나서는', '한 끼를 먹고 나서', gap !== null ? `${gap}분 뒤` : '잠시 후'];
+  else if (prevTag === 'drink') pool = ['한 잔을 마시고 나서는', '커피를 마시고 나서', gap !== null ? `${gap}분 뒤` : '잠시 후'];
+  else if (prevTag === 'walk') pool = ['걷고 나서는', '산책을 마치고', gap !== null ? `${gap}분 뒤` : '잠시 후'];
+  else if (prevTag === 'exercise') pool = ['운동을 마치고', gap !== null ? `${gap}분 뒤` : '잠시 후'];
+  else if (gap !== null && gap <= 1) pool = ['곧바로', '이어서', '바로'];
+  else if (gap !== null) pool = [`${gap}분 뒤`, `${gap}분 뒤에는`, '잠시 후'];
+  else pool = ['잠시 후', '이어서'];
+  return pickArr(pool, seed);
+}
+
+function coreForCut(p, ctx, bias, idx, groupLen) {
   const raw = p.raw;
   const text = stripPlayfulTail(raw);
-  const pPlace = p.place !== undefined ? p.place : placeOf(p.m);
-  const place = pPlace && !placeOverlapsMemo(pPlace, raw) ? pPlace : '';
-  const isFirst = idx === 0;
-
   if (!raw) {
-    if (tone === '담백') {
-      const list = [`${bucket.lead} ${place ? place + '에서 ' : ''}사진 한 장을 남겼다.`];
-      if (canUseExact(min)) list.push(`${exactTimeKo(min)}, ${place ? place + '에서 ' : ''}한 컷을 찍어 두었다.`);
-      return pickArr(list, bias + idx);
-    }
-    if (tone === '유쾌') {
-      const list = [
-        `${bucket.lead} ${place ? place + '에서 ' : ''}한 컷만 슬쩍 남겼다.`,
-        `${bucket.phrase}${place ? ', ' + place + '에서' : ''} 말없이 한 컷을 채워 넣었다.`,
-      ];
-      if (canUseExact(min)) list.push(`${exactTimeKo(min)}의 한 컷, 오늘의 필름에 슬쩍 추가해 두었다.`);
-      return pickArr(list, bias + idx);
-    }
-    const list = [
-      `${bucket.phrase}의 한 장은 ${place ? place + '에서 ' : ''}조용히 남겨 두었다.`,
-      `${bucket.lead} ${place ? place + '에서 ' : ''}말없이 한 장을 담아 두었다.`,
-    ];
-    if (canUseExact(min)) list.push(`${exactTimeKo(min)}, ${place ? place + '에서 ' : ''}한 장을 조용히 남겨 두었다.`);
-    return pickArr(list, bias + idx);
+    const pool = idx === 0 && groupLen > 1
+      ? ['첫 컷을 남겼다', '사진 한 장을 남겼다', '한 컷을 찍었다']
+      : ['한 컷을 남겼다', '사진 한 장을 남겼다', '한 컷을 찍었다'];
+    return { core: pickArr(pool, bias), tag: 'photo' };
   }
-
   if (!text) {
-    const coreMap = {
-      감성: '그냥 웃음이 나는 한 장면이었다',
-      담백: '메모 대신 웃음만 남아 있는 컷이었다',
-      유쾌: '이유는 모르겠지만 그냥 웃긴 한 컷이었다',
+    return {
+      core: pickArr(['그냥 웃음이 나오는 한 장면이었다', '웃음만 남은 한 컷이었다', '이유 없이 웃긴 한 컷이었다'], bias),
+      tag: 'generic',
     };
-    const core = coreMap[tone];
-    const list = [`${bucket.lead} ${place ? place + '에서 ' : ''}${core}.`, `${bucket.phrase}의 한 장은 ${place ? place + '에서 ' : ''}${core}.`];
-    return pickArr(list, bias + idx);
+  }
+  const parsed = parseMemo(raw, text, p.bucket);
+  if (parsed.giLead) {
+    const tailPool = idx === 0 && groupLen > 1
+      ? ['첫 컷을 남겼다', '한 컷을 담았다', '한 장을 찍었다']
+      : ['한 컷을 남겼다', '한 장을 담았다', '한 컷을 더했다'];
+    return { core: `${parsed.giLead} ${pickArr(tailPool, bias)}`, tag: parsed.tag };
+  }
+  let core = pickArr(parsed.primaries, bias);
+  // 첫 컷이 아침·오전이고 drink/food 면 "~로 하루를 열었다" 로 연다.
+  if (idx === 0 && p.bucket && p.bucket.morning && parsed.openingCore && bias % 2 === 0) {
+    core = parsed.openingCore;
+  }
+  return { core, tag: parsed.tag };
+}
+
+function sceneWrapLine(group, tags, anchorPlace, ctx, bias) {
+  const first = group[0];
+  const last = group[group.length - 1];
+  if (first.min === null || first.min === undefined || last.min === null || last.min === undefined) return '';
+  const dur = last.min - first.min;
+  if (dur <= 0) return '';
+  const durKo = koreanMinuteDuration(dur);
+  const isHome = /(^|\s)집($|\s)/.test(anchorPlace || '');
+  const noun = anchorPlace && !isHome ? '외출' : '시간';
+  const lead = dur <= 30 ? `${durKo} 남짓한 짧은 ${noun}` : `${durKo} 남짓 이어진 ${noun}`;
+  const tag = pickSceneTag(tags);
+  const tone = ctx.tone === '담백' || ctx.tone === '유쾌' ? ctx.tone : '감성';
+  const tail = pickArr((WRAP_TAILS[tag] || WRAP_TAILS.generic)[tone], bias);
+  return `${lead}이었지만, ${tail}`;
+}
+
+function buildScene(group, ctx, bias) {
+  const first = group[0];
+  const anchorPlace = group.map((p) => p.place).find(Boolean) || '';
+  const timePhrase = timePhraseFor(first, bias);
+  const cores = [];
+  const tags = [];
+  group.forEach((p, i) => {
+    const info = coreForCut(p, ctx, bias, i, group.length);
+    cores.push(info.core);
+    tags.push(info.tag);
+  });
+
+  const placePrefix = anchorPlace ? `${anchorPlace}에서 ` : '';
+  let para = timePhrase ? `${timePhrase} ${placePrefix}${cores[0]}.` : `${placePrefix}${cores[0]}.`;
+  para = para.replace(/\s+/g, ' ').trim();
+
+  for (let i = 1; i < group.length; i++) {
+    const prev = group[i - 1];
+    const cur = group[i];
+    const gap = prev.min !== null && prev.min !== undefined && cur.min !== null && cur.min !== undefined ? cur.min - prev.min : null;
+    const conn = connectorFor(tags[i - 1], gap, bias);
+    para += ` ${conn} ${cores[i].replace(/\.$/, '')}.`;
   }
 
-  const parsed = parseMemo(raw, text, bucket);
-  let core = pickArr(parsed.primaries, bias + idx);
-  if (isFirst && bucket.morning && parsed.openingCore && (bias + idx) % 2 === 0) core = parsed.openingCore;
+  if (group.length > 1) {
+    const wrap = sceneWrapLine(group, tags, anchorPlace, ctx, bias);
+    if (wrap) para += ` ${wrap}`;
+  }
 
-  const tagPool = !parsed.neg && REFLECT[parsed.tag] && REFLECT[parsed.tag][tone] && bias % 3 !== 2 ? REFLECT[parsed.tag][tone] : REFLECT.generic[tone];
-  const reflect = pickArr(tagPool, bias + idx);
-  const frames = momentFrames({ tone, min, bucket, place, core });
-  let para = `${pickArr(frames, bias + idx)} ${reflect}`;
-  if (tone === '유쾌' && hasLaugh(raw) && (bias + idx) % 2 === 0) para += ' ㅋㅋ';
+  if (ctx.tone === '유쾌' && group.some((p) => hasLaugh(p.raw))) para += ' ㅋㅋ';
   return para;
-}
-
-function buildOpening(ctx, bias) {
-  const { tone, weekday, dayPartWord, place, season, weather, month } = ctx;
-  const temp = weatherTempRange(weather);
-  const cond = conditionAdjective(weather && weather.label);
-  const hasWeather = !!(weather && (cond || temp));
-  if (hasWeather) {
-    const lead = weatherLeadSentence({ tone, temp, cond, place, weekday, dayPart: dayPartWord });
-    const mood = moodSentence(tone, weather, season, bias + 1, true);
-    return `${lead} ${mood}`;
-  }
-  const lead = seasonalLeadSentence({ tone, weekday, dayPart: dayPartWord, place, month, season }, bias);
-  return lead;
-}
-
-const CLOSINGS = {
-  감성: [
-    ({ ko }) => `하루가 지나도 오늘의 장면은 이 종이 위에 그대로 남아 있을 것이다.`,
-    ({ ko }) => `사진 ${ko} 장에 오늘 하루가 가지런히 담겼다.`,
-    ({ ko }) => `나중에 이 페이지를 다시 열면, 오늘의 시간이 그대로 떠오를 것이다.`,
-    ({ ko }) => `오늘의 필름은 이렇게 한 장씩 채워졌다.`,
-  ],
-  담백: [
-    ({ ko }) => `적어 둔 시간과 메모가 있으니 오늘은 이걸로 기억하기로 했다.`,
-    ({ ko }) => `사진 ${ko} 장이 오늘을 짧게 정리해 주었다.`,
-    ({ ko }) => `오늘의 기록은 여기까지. 내일의 필름도 천천히 채워 가면 된다.`,
-    ({ ko }) => `이 정도면 오늘 하루를 남기기에 충분했다.`,
-  ],
-  유쾌: [
-    ({ ko }) => `사진 ${ko} 장, 오늘 하루 꽤 알차게 담았다.`,
-    ({ ko }) => `이 컷들, 나중에 다시 봐도 웃음이 날 것 같다.`,
-    ({ ko }) => `오늘의 필름, 현상해 보면 의외로 잘 나왔을지도 모르겠다.`,
-    ({ ko }) => `오늘은 여기까지, 내일의 필름도 기대해 보자.`,
-  ],
-};
-
-function buildClosing(ctx, bias, parsedList) {
-  const { tone, ko } = ctx;
-  let line = pickArr(CLOSINGS[tone], bias)({ ko });
-  const noMemoCount = parsedList.filter((p) => !p.raw).length;
-  if (noMemoCount > 0) {
-    const notes = {
-      감성: '메모 없이 남긴 컷들은 사진만으로 오늘을 대신 기억해 줄 것이다.',
-      담백: '메모를 적지 않은 컷은 사진으로만 남겨 두었다.',
-      유쾌: '메모 없는 컷들도 필름 위에선 제 몫을 톡톡히 한다.',
-    };
-    line += ' ' + notes[tone];
-  }
-  return line;
 }
 
 /* ── 제목 · 기분 ─────────────────────────────────────────── */
@@ -791,74 +730,44 @@ function buildMood(weather) {
 
 /* ── 공개 API ─────────────────────────────────────────────── */
 
-/* ── 본문 동네 표기: 같은 외출 묶음 정리 ─────────────────── */
-
-// 간격이 이 안이면 한 번의 외출(같은 동네 생활권)로 보고, 첫 컷 동네 하나로 부르고
-// 뒤 컷에서는 동네를 다시 말하지 않는다. (moment.place_name·좌표 원본은 건드리지 않는다)
-const PLACE_MERGE_MINUTES = 45;
-
-function assignBodyPlaces(list) {
-  let i = 0;
-  while (i < list.length) {
-    let j = i;
-    while (j + 1 < list.length) {
-      const a = list[j];
-      const b = list[j + 1];
-      if (a.min === null || b.min === null) break;
-      const gap = b.min - a.min;
-      if (gap < 0 || gap > PLACE_MERGE_MINUTES) break;
-      j++;
-    }
-    const group = list.slice(i, j + 1);
-    if (group.length > 1) {
-      const anchor = group.map((p) => p.place).find(Boolean) || '';
-      let spoken = false;
-      for (const p of group) {
-        if (!p.place) continue;
-        if (!spoken) { p.place = anchor; spoken = true; }
-        else p.place = '';
-      }
-    }
-    i = j + 1;
-  }
-}
-
 /*
   buildLocalDraft({ date, moments, weather, tone, avoid })
     avoid: 지금 보여 주고 있는 본문(다시 쓰기 때 같은 문장이 나오지 않도록)
     → { title, mood, body }
 */
 export function buildLocalDraft({ date, moments, weather, tone, avoid }) {
-  const useTone = CLOSINGS[tone] ? tone : '감성';
+  const useTone = tone === '담백' || tone === '유쾌' ? tone : '감성';
   const sorted = sortMoments(Array.isArray(moments) ? moments.slice() : []);
   const { m, d, weekday } = dateParts(date);
   const season = seasonOf(m);
   const n = sorted.length;
   const ko = koCount(n);
 
-  const parsedList = sorted.map((mm) => ({
-    m: mm,
-    min: timeMinutesOf(mm),
-    bucket: bucketOf(timeMinutesOf(mm)),
-    raw: cleanMemo(mm.memo),
-    place: placeOf(mm),
-  }));
-  assignBodyPlaces(parsedList);
+  const parsedList = sorted.map((mm) => {
+    const min = timeMinutesOf(mm);
+    const raw = cleanMemo(mm.memo);
+    const pl = placeOf(mm);
+    return {
+      m: mm,
+      min,
+      bucket: bucketOf(min),
+      raw,
+      place: pl && !placeOverlapsMemo(pl, raw) ? pl : '',
+    };
+  });
 
-  const firstBucket = parsedList.map((p) => p.bucket).find(Boolean) || null;
-  const dayPartWord = firstBucket ? firstBucket.opening : '하루';
   const weatherPlace = weather && weather.place && weather.place !== '촬영 위치' ? String(weather.place).trim() : '';
   const firstPlace = sorted.map(placeOf).find(Boolean) || '';
   const place = weatherPlace || firstPlace || '';
+  const ctx = { date, month: m, day: d, weekday: `${weekday}요일`, season, place, n, ko, weather, tone: useTone };
 
-  const ctx = { date, month: m, day: d, weekday: `${weekday}요일`, season, place, dayPartWord, n, ko, weather, tone: useTone };
+  const scenes = buildScenes(parsedList);
 
   let body = '';
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (let attempt = 0; attempt < 24; attempt++) {
     const bias = attempt;
     const paras = [buildOpening(ctx, bias)];
-    parsedList.forEach((p, idx) => paras.push(buildMoment(p, idx, ctx, bias)));
-    paras.push(buildClosing(ctx, bias, parsedList));
+    for (const scene of scenes) paras.push(buildScene(scene, ctx, bias));
     body = paras.filter(Boolean).join('\n\n');
     if (!avoid || body !== avoid) break;
   }

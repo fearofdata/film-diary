@@ -1481,8 +1481,10 @@ async function generateDraft() {
     });
   }
   const source = draft.source || 'local-draft';
+  const toSave = { ...draft, source };
+  if (source === 'local-draft') toSave.draft_version = store.LOCAL_DRAFT_VERSION;
   try {
-    store.saveEntry(dateForDraft, { ...draft, source });
+    store.saveEntry(dateForDraft, toSave);
   } catch (e) {
     showToast(storageErrorMessage(e));
     return;
@@ -1496,7 +1498,9 @@ async function generateDraft() {
   showToast(msg);
 }
 
-// 기기에 남아 있는 v3 이전 localStorage 초안(옛 근무일지 문구)은 새 감성 초안으로 한 번 갈아 끼운다.
+// 기기에 남아 있는 v7 이전 localStorage 초안(v2 근무일지 문구 + v3~v6 상투어·문단 쪼개짐)은
+// 새로고침 때 새 템플릿(v7)으로 한 번 갈아 끼운다.
+// 사용자가 직접 수정한 일기(source: 'manual')와 ai-draft·sample 은 isLegacyLocalDraft 가 걸러 건드리지 않는다.
 function upgradeLegacyDrafts() {
   try {
     for (const date of store.getEntryDates()) {
@@ -1511,7 +1515,7 @@ function upgradeLegacyDrafts() {
         tone: store.getSettings().tone,
         avoid: entry.body,
       });
-      store.saveEntry(date, { ...draft, source: 'local-draft' });
+      store.saveEntry(date, { ...draft, source: 'local-draft', draft_version: store.LOCAL_DRAFT_VERSION });
     }
   } catch (e) { /* 저장 공간 부족 등은 조용히 넘어간다 */ }
 }
@@ -2568,7 +2572,7 @@ function openPrivacySheet() {
         <li>날씨를 불러올 때: 사진의 위치 좌표(없으면 기본 지역 좌표)를 Open-Meteo에 보내요.</li>
         <li>장소 이름을 찾을 때: 사진의 위치 좌표를 BigDataCloud에 보내요.</li>
         <li>글꼴을 불러올 때: Google Fonts·jsDelivr에 접속해요. (기록 내용은 보내지 않아요)</li>
-        ${store.isRemoteDiaryEnabled() ? '<li>일기 초안을 AI로 만들 때: 사진(압축본)과 촬영 시각·장소·메모·날씨를 Cloudflare Worker를 거쳐 Google Gemini API로 보내요.</li>' : ''}
+        ${store.isRemoteDiaryEnabled() ? '<li>일기 초안을 AI로 만들 때: 사진(압축본)과 촬영 시각·장소·메모·날씨를 Cloudflare Worker를 거쳐 Anthropic Claude API로 보내 일기를 써요.</li>' : ''}
       </ul>
       <h4>지우고 싶을 때</h4>
       <p>설정 → 모든 기록 지우기를 누르면 이 기기에 저장된 사진·메모·일기가 모두 지워져요. 브라우저 데이터를 지워도 함께 사라져요.</p>
